@@ -67,8 +67,10 @@ const preSpeechTimeout = 3 * time.Second
 
 // audioCaptureWindow is the hard maximum duration for audio collection. VAD-based
 // end-of-speech detection will normally finalize the pipeline sooner, but this cap
-// prevents infinite recording in noisy environments where silence never arrives.
-const audioCaptureWindow = 15 * time.Second
+// prevents infinite recording in noisy environments where silence never arrives. It was
+// 15 s, which cut off long messages spoken without pauses. 30 s fits long commands while
+// limiting how long a false trigger in a noisy room keeps the device listening.
+const audioCaptureWindow = 30 * time.Second
 
 // vadFrameSize is the number of bytes in one 32ms Silero VAD window at 16kHz 16-bit mono.
 // 512 samples * 2 bytes/sample = 1024 bytes.
@@ -114,7 +116,7 @@ const sttTranscriptTimeout = 10 * time.Second
 const sttHandshakeTimeout = 5 * time.Second
 
 // sttAudioQueueSize is the number of audio chunks the STT worker can buffer while it
-// dials. A full audioCaptureWindow is 15s / 32ms approximately 469 chunks of 1024 bytes;
+// dials. A full audioCaptureWindow is 30s / 32ms approximately 938 chunks of 1024 bytes;
 // 2048 leaves a large margin for bursts and alternate chunk sizes, and a chunk that
 // overflows the queue is audio lost from the transcript, so headroom is cheap.
 const sttAudioQueueSize = 2048
