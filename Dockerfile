@@ -4,12 +4,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget unzip && r
 
 # ONNX Runtime is a C shared library that silero-vad-go links against via CGO.
 # We install it to a fixed prefix so the CGO env vars below can point at it consistently.
-RUN wget -q https://github.com/microsoft/onnxruntime/releases/download/v1.18.1/onnxruntime-linux-x64-1.18.1.tgz \
-    && tar -xzf onnxruntime-linux-x64-1.18.1.tgz \
+# The GitHub release tarballs for onnxruntime 1.18.1 are gone (the assets 404), so we
+# take the same 1.18.1 linux-x64 build from the official NuGet package, which is a plain
+# zip with the headers under build/native/include and the library under
+# runtimes/linux-x64/native.
+RUN wget -q -O onnxruntime.nupkg https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg \
+    && unzip -q onnxruntime.nupkg 'build/native/include/*' 'runtimes/linux-x64/native/*' -d onnxruntime \
     && mkdir -p /usr/local/lib/onnxruntime \
-    && cp -r onnxruntime-linux-x64-1.18.1/include /usr/local/lib/onnxruntime/ \
-    && cp -r onnxruntime-linux-x64-1.18.1/lib /usr/local/lib/onnxruntime/ \
-    && rm -rf onnxruntime-linux-x64-1.18.1 onnxruntime-linux-x64-1.18.1.tgz
+    && mv onnxruntime/build/native/include /usr/local/lib/onnxruntime/include \
+    && mv onnxruntime/runtimes/linux-x64/native /usr/local/lib/onnxruntime/lib \
+    && rm -rf onnxruntime onnxruntime.nupkg
 
 # The Silero VAD model is not embedded in the Go binary; it is loaded at runtime from
 # the working directory. We download it here so the runtime image can include it.
