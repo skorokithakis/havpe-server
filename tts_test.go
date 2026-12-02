@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -136,5 +137,102 @@ func TestSetPendingTTSStream_closesReplacedStream(t *testing.T) {
 
 	if !unread.closed.Load() {
 		t.Error("replacing an unread TTS stream should close it")
+	}
+}
+
+// capturedTTSRequest is what the fake Soniox TTS server saw.
+type capturedTTSRequest struct {
+	method        string
+	authorization string
+	contentType   string
+	body          map[string]interface{}
+}
+
+// TestOpenTTSSpeechStream_sonioxRequest verifies the exact request Soniox TTS expects:
+// a bearer token, the tts-rt-v2 model, the configured voice and language, mp3 output, and
+// the current speed setting.
+func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
+	originalProviders := activeProviders
+	settingsMutex.Lock()
+	originalLanguage := currentSettings.SttLanguage
+	originalSpeed := currentSettings.TtsSpeed
+	currentSettings.SttLanguage = "de"
+	currentSettings.TtsSpeed = 1.2
+	settingsMutex.Unlock()
+	t.Cleanup(func() {
+		activeProviders = originalProviders
+		settingsMutex.Lock()
+		currentSettings.SttLanguage = originalLanguage
+		currentSettings.TtsSpeed = originalSpeed
+		settingsMutex.Unlock()
+	})
+
+	requests := make(chan capturedTTSRequest, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var body map[string]interface{}
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			http.Error(writer, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		requests <- capturedTTSRequest{
+			method:        request.Method,
+			authorization: request.Header.Get("Authorization"),
+			contentType:   request.Header.Get("Content-Type"),
+			body:          body,
+		}
+		writer.Header().Set("Content-Type", "audio/mpeg")
+		writer.Write([]byte("mp3"))
+	}))
+	defer server.Close()
+
+	activeProviders = providerConfig{
+		ttsProvider:       providerSoniox,
+		sonioxAPIKey:      "soniox-key",
+		sonioxVoice:       "Sebastian",
+		sonioxTTSEndpoint: server.URL,
+	}
+
+	stream, err := openTTSSpeechStream("Hello there")
+	if err != nil {
+		t.Fatalf("openTTSSpeechStream: %v", err)
+	}
+	audio, err := io.ReadAll(stream)
+	stream.Close()
+	if err != nil {
+		t.Fatalf("read TTS stream: %v", err)
+	}
+	if string(audio) != "mp3" {
+		t.Errorf("TTS audio: got %q, want %q", audio, "mp3")
+	}
+
+	select {
+	case request := <-requests:
+		if request.method != http.MethodPost {
+			t.Errorf("method: got %q, want POST", request.method)
+		}
+		if request.authorization != "Bearer soniox-key" {
+			t.Errorf("Authorization: got %q, want %q", request.authorization, "Bearer soniox-key")
+		}
+		if request.contentType != "application/json" {
+			t.Errorf("Content-Type: got %q, want application/json", request.contentType)
+		}
+		want := map[string]interface{}{
+			"model":        "tts-rt-v2",
+			"text":         "Hello there",
+			"voice":        "Sebastian",
+			"language":     "de",
+			"audio_format": "mp3",
+			"speed":        1.2,
+		}
+		for key, wantValue := range want {
+			if got := request.body[key]; got != wantValue {
+				t.Errorf("body[%q]: got %v, want %v", key, got, wantValue)
+			}
+		}
+		if len(request.body) != len(want) {
+			t.Errorf("body has %d fields, want %d: %v", len(request.body), len(want), request.body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the TTS request")
 	}
 }

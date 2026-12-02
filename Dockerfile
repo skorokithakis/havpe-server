@@ -40,7 +40,7 @@ RUN go build -o havpe-server .
 
 FROM debian:bookworm-slim
 
-# The server makes HTTPS calls to external APIs (ElevenLabs), so it needs
+# The server makes HTTPS calls to external speech APIs, so it needs
 # trusted root certificates that bookworm-slim doesn't ship.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 

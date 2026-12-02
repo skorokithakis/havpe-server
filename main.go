@@ -136,14 +136,101 @@ var settingsMutex sync.RWMutex
 // settingsFilePath is the path to the settings JSON file, set from the -settings flag.
 var settingsFilePath string
 
-// buildSTTWebSocketURL constructs the ElevenLabs realtime STT WebSocket URL using the
-// current SttLanguage setting. Query params select the model, language, audio format,
-// and commit strategy. commit_strategy=manual means we control when transcription is
-// finalized by sending a chunk with commit=true.
+// Provider names accepted by STT_PROVIDER and TTS_PROVIDER.
+const (
+	providerElevenLabs = "elevenlabs"
+	providerSoniox     = "soniox"
+)
+
+// providerConfig is the provider selection, credentials, and resolved endpoints from the
+// environment at startup. The zero value selects the ElevenLabs defaults, which is what
+// tests that never call main() rely on; main() replaces it with resolveProviderConfig.
+type providerConfig struct {
+	sttProvider       string
+	ttsProvider       string
+	elevenLabsAPIKey  string
+	sonioxAPIKey      string
+	sonioxVoice       string
+	sonioxSTTEndpoint string
+	sonioxTTSEndpoint string
+}
+
+// resolveProviderConfig applies the defaults for the provider selection and validates the
+// result. Both providers default to ElevenLabs so an existing environment keeps working.
+// A key is only required for a provider that is actually selected, but the region is
+// always validated because a typo there should not lurk until the first Soniox request.
+// It is a separate function so tests can exercise startup validation without log.Fatalf.
+func resolveProviderConfig(sttProviderValue string, ttsProviderValue string, elevenLabsAPIKeyValue string, sonioxAPIKeyValue string, sonioxRegionValue string, sonioxVoiceValue string) (providerConfig, error) {
+	if sttProviderValue == "" {
+		sttProviderValue = providerElevenLabs
+	}
+	if ttsProviderValue == "" {
+		ttsProviderValue = providerElevenLabs
+	}
+	if sonioxRegionValue == "" {
+		sonioxRegionValue = "us"
+	}
+	if sonioxVoiceValue == "" {
+		sonioxVoiceValue = "Sebastian"
+	}
+
+	if sttProviderValue != providerElevenLabs && sttProviderValue != providerSoniox {
+		return providerConfig{}, fmt.Errorf("STT_PROVIDER must be %q or %q (got %q)", providerElevenLabs, providerSoniox, sttProviderValue)
+	}
+	if ttsProviderValue != providerElevenLabs && ttsProviderValue != providerSoniox {
+		return providerConfig{}, fmt.Errorf("TTS_PROVIDER must be %q or %q (got %q)", providerElevenLabs, providerSoniox, ttsProviderValue)
+	}
+
+	usesSoniox := sttProviderValue == providerSoniox || ttsProviderValue == providerSoniox
+	usesElevenLabs := sttProviderValue == providerElevenLabs || ttsProviderValue == providerElevenLabs
+	if usesSoniox && sonioxAPIKeyValue == "" {
+		return providerConfig{}, fmt.Errorf("SONIOX_API_KEY environment variable is required when STT_PROVIDER or TTS_PROVIDER is %q", providerSoniox)
+	}
+	if usesElevenLabs && elevenLabsAPIKeyValue == "" {
+		return providerConfig{}, fmt.Errorf("ELEVENLABS_API_KEY environment variable is required when STT_PROVIDER or TTS_PROVIDER is %q", providerElevenLabs)
+	}
+
+	sttHost, ttsHost, err := sonioxHosts(sonioxRegionValue)
+	if err != nil {
+		return providerConfig{}, err
+	}
+
+	return providerConfig{
+		sttProvider:       sttProviderValue,
+		ttsProvider:       ttsProviderValue,
+		elevenLabsAPIKey:  elevenLabsAPIKeyValue,
+		sonioxAPIKey:      sonioxAPIKeyValue,
+		sonioxVoice:       sonioxVoiceValue,
+		sonioxSTTEndpoint: "wss://" + sttHost + "/transcribe-websocket",
+		sonioxTTSEndpoint: "https://" + ttsHost + "/tts",
+	}, nil
+}
+
+// sonioxHosts maps a Soniox region to its STT and TTS hostnames. The us cluster has no
+// region prefix in its hostnames; every other cluster does.
+func sonioxHosts(region string) (string, string, error) {
+	switch region {
+	case "us":
+		return "stt-rt.soniox.com", "tts-rt.soniox.com", nil
+	case "eu", "jp", "in":
+		return "stt-rt." + region + ".soniox.com", "tts-rt." + region + ".soniox.com", nil
+	default:
+		return "", "", fmt.Errorf("SONIOX_REGION must be one of us, eu, jp, in (got %q)", region)
+	}
+}
+
+// buildSTTWebSocketURL constructs the realtime STT WebSocket URL for the selected
+// provider. The ElevenLabs URL carries the language, audio format, and commit strategy as
+// query params; commit_strategy=manual means we control when transcription is finalized
+// by sending a chunk with commit=true. The Soniox URL is fixed per region and is
+// configured by a JSON message after the connection opens.
 func buildSTTWebSocketURL() string {
 	settingsMutex.RLock()
 	language := currentSettings.SttLanguage
 	settingsMutex.RUnlock()
+	if activeProviders.sttProvider == providerSoniox {
+		return activeProviders.sonioxSTTEndpoint
+	}
 	return "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&language_code=" + url.QueryEscape(language) + "&audio_format=pcm_16000&commit_strategy=manual"
 }
 
@@ -177,8 +264,19 @@ const backoffMax = 60 * time.Second
 // at startup by loading the ONNX model from the working directory.
 var detector *speech.Detector
 
-// elevenLabsAPIKey is the ElevenLabs API key read from the ELEVENLABS_API_KEY env var at startup.
-var elevenLabsAPIKey string
+// activeProviders holds the provider selection, credentials, voice, and region-specific
+// endpoints resolved from the environment at startup. Its zero value uses the ElevenLabs
+// path, which is what tests that never call main() rely on.
+var activeProviders providerConfig
+
+// sttAPIKey returns the API key for the selected STT provider. It is empty when the
+// provider has no key configured, which happens in tests where main() is never called.
+func sttAPIKey() string {
+	if activeProviders.sttProvider == providerSoniox {
+		return activeProviders.sonioxAPIKey
+	}
+	return activeProviders.elevenLabsAPIKey
+}
 
 // webhookURL is the full webhook URL (with embedded credentials) read from WEBHOOK_URL at startup.
 var webhookURL string
@@ -909,12 +1007,21 @@ func main() {
 		log.Fatalf("API_PASSWORD environment variable is required")
 	}
 
-	// In recording mode the ElevenLabs and webhook vars are unused, so we skip them.
+	// In recording mode the speech provider and webhook vars are unused, so we skip them.
 	if recordDir == "" {
-		elevenLabsAPIKey = os.Getenv("ELEVENLABS_API_KEY")
-		if elevenLabsAPIKey == "" {
-			log.Fatalf("ELEVENLABS_API_KEY environment variable is required")
+		providers, err := resolveProviderConfig(
+			os.Getenv("STT_PROVIDER"),
+			os.Getenv("TTS_PROVIDER"),
+			os.Getenv("ELEVENLABS_API_KEY"),
+			os.Getenv("SONIOX_API_KEY"),
+			os.Getenv("SONIOX_REGION"),
+			os.Getenv("SONIOX_VOICE"),
+		)
+		if err != nil {
+			log.Fatalf("provider configuration: %v", err)
 		}
+		activeProviders = providers
+		log.Printf("providers: stt=%s tts=%s", activeProviders.sttProvider, activeProviders.ttsProvider)
 
 		webhookURL = os.Getenv("WEBHOOK_URL")
 		if webhookURL == "" {
@@ -1342,6 +1449,9 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 	var request api.VoiceAssistantRequest
 	if err := proto.Unmarshal(data, &request); err != nil {
 		log.Printf("unmarshal VoiceAssistantRequest: %v", err)
+		// The request is unusable, but any worker from the previous run still owns a
+		// socket and goroutines, so stop it before clearing the state that references it.
+		closeSTTWorker(pipeline)
 		*pipeline = pipelineState{}
 		return nil
 	}
@@ -1377,20 +1487,20 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		log.Printf("reset VAD detector: %v", err)
 	}
 
-	// Start the ElevenLabs realtime STT WebSocket in the background: the device does not
+	// Start the selected realtime STT WebSocket in the background: the device does not
 	// open its microphone until it receives VoiceAssistantResponse below, so dialing
 	// synchronously here would lose whatever the user says while the dial completes.
 	// Recording mode does not use the WebSocket (it saves WAV files instead), so we
-	// skip this when recordDir is set. We also skip when elevenLabsAPIKey is empty,
+	// skip this when recordDir is set. We also skip when the provider has no key,
 	// which happens in tests where main() is never called.
-	if recordDir == "" && elevenLabsAPIKey != "" {
+	if recordDir == "" && sttAPIKey() != "" {
 		sttURL, err := url.Parse(buildSTTWebSocketURL())
 		if err != nil {
 			// A parse error here means the language setting produced an invalid URL, which
 			// should not happen since we use url.QueryEscape on the language value.
-			log.Fatalf("parse ElevenLabs STT WebSocket URL: %v", err)
+			log.Fatalf("parse STT WebSocket URL: %v", err)
 		}
-		pipeline.sttWorker = startSTTWorker(sttURL.String(), elevenLabsAPIKey, pipeline.transcriptChannel)
+		pipeline.sttWorker = startSTTWorker(activeProviders.sttProvider, sttURL.String(), sttAPIKey(), pipeline.transcriptChannel)
 	}
 
 	// port=0 tells the device to stream audio over the API connection rather than UDP.
@@ -1412,12 +1522,13 @@ type sttAudioItem struct {
 	commit    bool
 }
 
-// sttWorker streams pipeline audio to the ElevenLabs realtime STT WebSocket from its own
+// sttWorker streams pipeline audio to the selected realtime STT WebSocket from its own
 // goroutine, so handleVoiceAssistantRequest can answer the device immediately. It owns
 // the dial, the socket, and the ordering of audio chunks; the read side stays in
 // readSTTMessages. Cancelling stops the worker and closes the socket whether the dial is
 // still running or has completed.
 type sttWorker struct {
+	provider          string
 	sttURL            string
 	apiKey            string
 	transcriptChannel chan string
@@ -1425,11 +1536,12 @@ type sttWorker struct {
 	cancel            context.CancelFunc
 }
 
-// startSTTWorker starts dialing the ElevenLabs STT WebSocket in the background and
-// returns the worker that the rest of the pipeline sends audio to.
-func startSTTWorker(sttURL string, apiKey string, transcriptChannel chan string) *sttWorker {
+// startSTTWorker starts dialing the STT WebSocket in the background and returns the
+// worker that the rest of the pipeline sends audio to.
+func startSTTWorker(provider string, sttURL string, apiKey string, transcriptChannel chan string) *sttWorker {
 	ctx, cancel := context.WithCancel(context.Background())
 	worker := &sttWorker{
+		provider:          provider,
 		sttURL:            sttURL,
 		apiKey:            apiKey,
 		transcriptChannel: transcriptChannel,
@@ -1440,18 +1552,24 @@ func startSTTWorker(sttURL string, apiKey string, transcriptChannel chan string)
 	return worker
 }
 
-// run dials the WebSocket, starts the reader, and writes queued audio in order until the
-// worker is cancelled or a write fails.
+// run dials the WebSocket, starts the reader, sends the session configuration, and writes
+// queued audio in order until the worker is cancelled or a write fails.
 func (worker *sttWorker) run(ctx context.Context) {
 	headers := http.Header{}
-	headers.Set("xi-api-key", worker.apiKey)
+	if worker.provider == providerSoniox {
+		// Soniox accepts the key only as a bearer token on the connection; putting it in
+		// the start message is deprecated and will be refused from January 2027.
+		headers.Set("Authorization", "Bearer "+worker.apiKey)
+	} else {
+		headers.Set("xi-api-key", worker.apiKey)
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: sttHandshakeTimeout}
 	dialStart := time.Now()
 	conn, _, err := dialer.DialContext(ctx, worker.sttURL, headers)
 	if err != nil {
 		// A cancelled dial is a normal teardown, not an error worth logging.
 		if ctx.Err() == nil {
-			log.Printf("open ElevenLabs STT WebSocket: %v", err)
+			log.Printf("open STT WebSocket: %v", err)
 		}
 		// No reader goroutine exists on this path, so close the channel here to make
 		// waitForTranscript fail fast. Once readSTTMessages starts, it owns closing the
@@ -1468,14 +1586,20 @@ func (worker *sttWorker) run(ctx context.Context) {
 		close(worker.transcriptChannel)
 		return
 	}
-	go readSTTMessages(conn, worker.transcriptChannel)
+	go readSTTMessages(worker.provider, conn, worker.transcriptChannel)
+
+	// Soniox needs a JSON start message before any audio, and the worker owns the write
+	// order, so it is sent here rather than from the request handler.
+	if worker.provider == providerSoniox && !sendSonioxConfig(conn) {
+		return
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case item := <-worker.audioChannel:
-			if !sendSTTChunk(conn, item.audioData, item.commit) {
+			if !sendSTTChunk(worker.provider, conn, item.audioData, item.commit) {
 				// Returning closes the socket, which makes readSTTMessages return and close
 				// the transcript channel, so the run fails fast rather than timing out.
 				return
@@ -1513,14 +1637,23 @@ func closeSTTWorker(pipeline *pipelineState) {
 	}
 }
 
-// readSTTMessages reads messages from the ElevenLabs realtime STT WebSocket until the
-// connection closes. When a committed_transcript message arrives, its text is sent to
-// transcriptChannel and the function returns. If the connection drops before a transcript
-// arrives, the channel is closed so waitForTranscript can fail fast instead of waiting
-// for the full timeout.
-func readSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
-	// Short voice commands sometimes produce partial_transcript messages but an empty
-	// committed_transcript. We track the last partial so we can fall back to it.
+// readSTTMessages reads messages from the selected realtime STT WebSocket until a
+// transcript arrives or the connection closes. When a transcript arrives, its text is
+// sent to transcriptChannel and the function returns. If the connection drops before a
+// transcript arrives, the channel is closed so waitForTranscript can fail fast instead of
+// waiting for the full timeout.
+func readSTTMessages(provider string, conn *websocket.Conn, transcriptChannel chan string) {
+	if provider == providerSoniox {
+		readSonioxSTTMessages(conn, transcriptChannel)
+		return
+	}
+	readElevenLabsSTTMessages(conn, transcriptChannel)
+}
+
+// readElevenLabsSTTMessages reads ElevenLabs realtime STT messages. Short voice commands
+// sometimes produce partial_transcript messages but an empty committed_transcript, so the
+// last partial is kept as a fallback.
+func readElevenLabsSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
 	lastPartialText := ""
 	for {
 		_, messageBytes, err := conn.ReadMessage()
@@ -1572,6 +1705,65 @@ func readSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
 			log.Printf("STT WebSocket: session started")
 		default:
 			log.Printf("STT WebSocket: received message: %s", messageBytes)
+		}
+	}
+}
+
+// readSonioxSTTMessages reads Soniox realtime STT responses and accumulates final token
+// text until the server emits the <fin> marker that acknowledges a finalize request.
+// Non-final tokens are provisional and are deliberately dropped: the final version of
+// each token is sent exactly once, so only final tokens can be concatenated safely.
+func readSonioxSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
+	var finalText strings.Builder
+	for {
+		_, messageBytes, err := conn.ReadMessage()
+		if err != nil {
+			log.Printf("Soniox STT WebSocket read: %v", err)
+			close(transcriptChannel)
+			return
+		}
+
+		var message struct {
+			Tokens []struct {
+				Text    string `json:"text"`
+				IsFinal bool   `json:"is_final"`
+			} `json:"tokens"`
+			ErrorCode    int    `json:"error_code"`
+			ErrorMessage string `json:"error_message"`
+		}
+		if err := json.Unmarshal(messageBytes, &message); err != nil {
+			log.Printf("Soniox STT WebSocket: unmarshal message: %v", err)
+			continue
+		}
+
+		if message.ErrorCode != 0 || message.ErrorMessage != "" {
+			// The server closes the connection right after an error frame, so the read
+			// loop will exit on its own; logging is all that is needed here.
+			log.Printf("Soniox STT WebSocket: error from server: code=%d message=%q", message.ErrorCode, message.ErrorMessage)
+		}
+
+		for _, token := range message.Tokens {
+			if !token.IsFinal {
+				continue
+			}
+			switch token.Text {
+			case "<fin>":
+				// Publish and stop consuming immediately: the frame may carry tokens after
+				// the marker (Soniox does not promise it is last), and those are not part
+				// of the finalized utterance.
+				text := strings.TrimSpace(finalText.String())
+				select {
+				case transcriptChannel <- text:
+				default:
+					log.Printf("Soniox STT WebSocket: transcriptChannel full, discarding duplicate transcript")
+				}
+				return
+			case "<end>":
+				// Endpoint detection is not enabled, but the marker is harmless if it
+				// ever appears, so it is dropped rather than spoken.
+			default:
+				finalText.WriteString(token.Text)
+			}
 		}
 	}
 }
@@ -1915,11 +2107,67 @@ func buildWAV(pcmData []byte) []byte {
 	return wavBuffer.Bytes()
 }
 
-// sendSTTChunk sends a single PCM audio chunk to the ElevenLabs realtime STT WebSocket.
-// When commit is true, the message signals ElevenLabs to finalize transcription. Returns
-// true on success, false on any error (which is also logged). The STT worker stops
-// sending on false because the run will fail when the read side closes.
-func sendSTTChunk(conn *websocket.Conn, audioData []byte, commit bool) bool {
+// sttWriteTimeout bounds a single STT WebSocket write so a stalled
+// connection cannot block the worker indefinitely.
+const sttWriteTimeout = 5 * time.Second
+
+// sendSonioxConfig sends the JSON start message that configures a Soniox transcription
+// session. It must be the first message on the connection, before any audio. The stream
+// uses manual finalization, so endpoint detection stays off and the pipeline decides when
+// the utterance ends. Returns true on success, false on any error (which is logged).
+func sendSonioxConfig(conn *websocket.Conn) bool {
+	settingsMutex.RLock()
+	language := currentSettings.SttLanguage
+	settingsMutex.RUnlock()
+
+	message := struct {
+		Model         string   `json:"model"`
+		AudioFormat   string   `json:"audio_format"`
+		SampleRate    int      `json:"sample_rate"`
+		NumChannels   int      `json:"num_channels"`
+		LanguageHints []string `json:"language_hints"`
+	}{
+		Model:         "stt-rt-v6",
+		AudioFormat:   "pcm_s16le",
+		SampleRate:    16000,
+		NumChannels:   1,
+		LanguageHints: []string{language},
+	}
+	messageBytes, err := json.Marshal(message)
+	if err != nil {
+		log.Printf("sendSonioxConfig: marshal message: %v", err)
+		return false
+	}
+	conn.SetWriteDeadline(time.Now().Add(sttWriteTimeout))
+	if err := conn.WriteMessage(websocket.TextMessage, messageBytes); err != nil {
+		log.Printf("sendSonioxConfig: write message: %v", err)
+		return false
+	}
+	return true
+}
+
+// sendSTTChunk sends a single PCM audio chunk to the selected realtime STT WebSocket.
+// When commit is true, the message signals the provider to finalize transcription.
+// ElevenLabs takes base64 audio in a JSON envelope; Soniox takes raw binary frames and a
+// separate finalize control message. Returns true on success, false on any error (which is
+// also logged). The STT worker stops sending on false because the run will fail when the
+// read side closes.
+func sendSTTChunk(provider string, conn *websocket.Conn, audioData []byte, commit bool) bool {
+	if provider == providerSoniox {
+		conn.SetWriteDeadline(time.Now().Add(sttWriteTimeout))
+		messageType := websocket.BinaryMessage
+		payload := audioData
+		if commit {
+			messageType = websocket.TextMessage
+			payload = []byte(`{"type":"finalize"}`)
+		}
+		if err := conn.WriteMessage(messageType, payload); err != nil {
+			log.Printf("sendSTTChunk: write message: %v", err)
+			return false
+		}
+		return true
+	}
+
 	message := struct {
 		MessageType string `json:"message_type"`
 		AudioBase64 string `json:"audio_base_64"`
@@ -1936,7 +2184,7 @@ func sendSTTChunk(conn *websocket.Conn, audioData []byte, commit bool) bool {
 		log.Printf("sendSTTChunk: marshal message: %v", err)
 		return false
 	}
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	conn.SetWriteDeadline(time.Now().Add(sttWriteTimeout))
 	if err := conn.WriteMessage(websocket.TextMessage, messageBytes); err != nil {
 		log.Printf("sendSTTChunk: write message: %v", err)
 		return false
@@ -2209,36 +2457,70 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// openTTSSpeechStream starts an ElevenLabs streaming TTS request and returns the
-// response body once the headers arrive. The caller owns the returned stream and must
-// close it. Using the streaming endpoint lets the device start playing while the rest
-// of the reply is still being generated.
+// openTTSSpeechStream starts a streaming TTS request with the selected provider and
+// returns the response body once the headers arrive. The caller owns the returned stream
+// and must close it. Using a streaming endpoint lets the device start playing while the
+// rest of the reply is still being generated.
 func openTTSSpeechStream(text string) (io.ReadCloser, error) {
 	settingsMutex.RLock()
 	speed := currentSettings.TtsSpeed
+	language := currentSettings.SttLanguage
 	settingsMutex.RUnlock()
 
-	payload := map[string]interface{}{
-		"text":     text,
-		"model_id": "eleven_flash_v2_5",
-		"voice_settings": map[string]interface{}{
-			"speed": speed,
-		},
+	var endpoint string
+	var headers map[string]string
+	var payload map[string]interface{}
+	if activeProviders.ttsProvider == providerSoniox {
+		endpoint = activeProviders.sonioxTTSEndpoint
+		headers = map[string]string{
+			"Content-Type":  "application/json",
+			"Authorization": "Bearer " + activeProviders.sonioxAPIKey,
+		}
+		payload = map[string]interface{}{
+			"model":        "tts-rt-v2",
+			"text":         text,
+			"voice":        activeProviders.sonioxVoice,
+			"language":     language,
+			"audio_format": "mp3",
+			"speed":        speed,
+		}
+	} else {
+		endpoint = "https://api.elevenlabs.io/v1/text-to-speech/bIHbv24MWmeRgasZH58o/stream"
+		headers = map[string]string{
+			"Content-Type": "application/json",
+			"xi-api-key":   activeProviders.elevenLabsAPIKey,
+			"Accept":       "audio/mpeg",
+		}
+		payload = map[string]interface{}{
+			"text":     text,
+			"model_id": "eleven_flash_v2_5",
+			"voice_settings": map[string]interface{}{
+				"speed": speed,
+			},
+		}
 	}
+
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
 		return nil, fmt.Errorf("marshal TTS payload: %w", err)
 	}
 	log.Printf("TTS request payload: %s", payloadBytes)
 
-	request, err := http.NewRequest("POST", "https://api.elevenlabs.io/v1/text-to-speech/bIHbv24MWmeRgasZH58o/stream", bytes.NewReader(payloadBytes))
+	request, err := http.NewRequest("POST", endpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return nil, fmt.Errorf("create TTS request: %w", err)
 	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("xi-api-key", elevenLabsAPIKey)
-	request.Header.Set("Accept", "audio/mpeg")
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
 
+	return doTTSRequest(request)
+}
+
+// doTTSRequest performs a prepared TTS request and returns the response body on a 200.
+// Any other status gets a bounded diagnostic body and an error, and the body is always
+// closed on failure so the connection is not leaked.
+func doTTSRequest(request *http.Request) (io.ReadCloser, error) {
 	response, err := ttsClient.Do(request)
 	if err != nil {
 		return nil, fmt.Errorf("TTS request: %w", err)

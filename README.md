@@ -3,14 +3,15 @@
 A standalone Go server that replaces Home Assistant as the voice pipeline
 backend for the [Home Assistant Voice PE](https://www.home-assistant.io/voice-pe/)
 device. It connects directly to the device over the ESPHome native API,
-captures microphone audio, transcribes it with ElevenLabs STT, posts the
-transcript to a webhook (e.g. a chatbot), and plays back the TTS response.
+captures microphone audio, transcribes it with the selected STT provider
+(ElevenLabs or Soniox), posts the transcript to a webhook (e.g. a chatbot), and
+plays back the TTS response.
 
 
 ## Prerequisites
 
 - Docker
-- An ElevenLabs API key (for STT and TTS)
+- An ElevenLabs or Soniox API key for whichever speech providers you select
 - A webhook URL that accepts a JSON POST and returns a response
 - The Voice PE device on the same network, reachable on port 6053
 
@@ -40,16 +41,51 @@ lines. Then re-flash the firmware to the device.
 
 | Variable             | Required | Description                                                                                    |
 |----------------------|----------|------------------------------------------------------------------------------------------------|
-| `ELEVENLABS_API_KEY` | Yes      | Your ElevenLabs API key for STT and TTS                                                        |
+| `STT_PROVIDER`       | No       | Speech-to-text provider: `elevenlabs` (default) or `soniox`.                                   |
+| `TTS_PROVIDER`       | No       | Text-to-speech provider: `elevenlabs` (default) or `soniox`.                                   |
+| `ELEVENLABS_API_KEY` | No       | Your ElevenLabs API key. Required only when `STT_PROVIDER` or `TTS_PROVIDER` is `elevenlabs`.  |
+| `SONIOX_API_KEY`     | No       | Your Soniox API key. Required only when `STT_PROVIDER` or `TTS_PROVIDER` is `soniox`.          |
+| `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
+| `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
 | `WEBHOOK_URL`        | Yes      | URL to POST transcripts to (receives JSON, returns JSON)                                       |
 | `WEBHOOK_PAYLOAD`    | Yes      | JSON template for the POST body; `$transcript` is replaced with the JSON-escaped transcript    |
 | `DEVICE_HOST`        | No       | Hostname or IP of the Voice PE device. If not set, the server discovers it via mDNS by looking for ESPHome devices named `home-assistant-voice-*`. |
 | `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs (HTTP Basic Auth).                           |
-| `STT_LANGUAGE`       | No       | ElevenLabs STT language code. Defaults to `en`.                                                |
-| `TTS_SPEED`          | No       | ElevenLabs TTS playback speed. Defaults to `1.0`.                                              |
+| `STT_LANGUAGE`       | No       | STT language code, used by both providers. Defaults to `en`.                                   |
+| `TTS_SPEED`          | No       | TTS playback speed. Defaults to `1.0`. Soniox accepts `0.7` to `1.3`.                           |
 
 You can use a `.envrc` file with [direnv](https://direnv.net/) to set these
 automatically.
+
+### Speech providers
+
+STT and TTS are selected independently, so you can mix providers. Both default
+to ElevenLabs, which keeps an existing setup working without any new variables.
+If either provider is Soniox, `SONIOX_API_KEY` is required; if either provider
+is ElevenLabs, `ELEVENLABS_API_KEY` is still required. An unknown provider or
+region stops the server at startup.
+
+`SONIOX_REGION` must match the region that the Soniox project owning the key was
+created in, because Soniox keys are scoped to one cluster. An EU project key
+only works with `SONIOX_REGION=eu`.
+
+With `TTS_PROVIDER=soniox`, the `stt_language` setting (from `STT_LANGUAGE` or
+the settings file) is also used as the TTS language, so replies are spoken in
+the same language that is transcribed.
+
+To run both providers on Soniox:
+
+```bash
+docker run --network host \
+  -e STT_PROVIDER=soniox \
+  -e TTS_PROVIDER=soniox \
+  -e SONIOX_API_KEY \
+  -e SONIOX_REGION=eu \
+  -e WEBHOOK_URL \
+  -e WEBHOOK_PAYLOAD \
+  -e API_PASSWORD \
+  ghcr.io/skorokithakis/havpe-server
+```
 
 
 ## Shortcuts
@@ -133,11 +169,12 @@ docker run --network host \
 ## Recording mode
 
 Recording mode captures raw audio from the device and saves it as WAV files
-for later use (e.g. as training data). In this mode the ElevenLabs and webhook
-environment variables are not required.
+for later use (e.g. as training data). In this mode the speech provider and
+webhook environment variables are not required.
 
 ```bash
 docker run --network host \
+  -e API_PASSWORD \
   -v ./recordings:/app/recordings \
   ghcr.io/skorokithakis/havpe-server \
   -record-dir /app/recordings

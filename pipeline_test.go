@@ -328,3 +328,28 @@ func TestHandleRecordingAudio_inactivePipelineIgnoredByParent(t *testing.T) {
 		t.Errorf("audioBuffer should be empty when pipeline is inactive, got %d bytes", len(pipeline.audioBuffer))
 	}
 }
+
+// TestHandleVoiceAssistantRequest_decodeErrorStopsWorker verifies that a malformed
+// request stops and clears any worker from the previous run, instead of resetting the
+// struct and leaving the socket and goroutines alive.
+func TestHandleVoiceAssistantRequest_decodeErrorStopsWorker(t *testing.T) {
+	conn := &nullConn{}
+	stopped := false
+	pipeline := &pipelineState{
+		active:    true,
+		sttWorker: &sttWorker{cancel: func() { stopped = true }},
+	}
+
+	// 0x08 is a field-1 varint tag with no value, which cannot be a valid request.
+	handleVoiceAssistantRequest(conn, []byte{0x08}, pipeline)
+
+	if !stopped {
+		t.Error("the previous run's STT worker was not stopped")
+	}
+	if pipeline.sttWorker != nil {
+		t.Error("sttWorker should be cleared after a malformed request")
+	}
+	if pipeline.active {
+		t.Error("pipeline should be reset after a malformed request")
+	}
+}
