@@ -52,7 +52,7 @@ lines. Then re-flash the firmware to the device.
 | `DEVICE_HOST`        | No       | Hostname or IP of the Voice PE device. If not set, the server discovers it via mDNS by looking for ESPHome devices named `home-assistant-voice-*`. |
 | `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs (HTTP Basic Auth).                           |
 | `STT_LANGUAGE`       | No       | STT language code, used by both providers. Defaults to `en`.                                   |
-| `TTS_SPEED`          | No       | TTS playback speed. Defaults to `1.0`. Soniox accepts `0.7` to `1.3`.                           |
+| `TTS_SPEED`          | No       | TTS playback speed for both providers. Defaults to `1.0`. ElevenLabs accepts `0.7` to `1.2`, Soniox `0.7` to `1.3`. The server does not check the range: with an out-of-range value, every reply fails and the device plays the error tone. |
 
 You can use a `.envrc` file with [direnv](https://direnv.net/) to set these
 automatically.
