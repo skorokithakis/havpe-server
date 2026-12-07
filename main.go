@@ -343,6 +343,13 @@ type connectionState struct {
 	// volume once.
 	mediaPlayerVolume      float32
 	mediaPlayerVolumeKnown bool
+	// speechEndTime is when the VAD ended the device's last run, the point every
+	// timing log line of that run measures from. It is only ever written at the start
+	// of a run, so it keeps the last run's value until the next one starts.
+	speechEndTime time.Time
+	// mediaPlayerState is the media player's state as last reported by the device,
+	// kept so that a state can be logged when it changes instead of on every report.
+	mediaPlayerState api.MediaPlayerState
 }
 
 // handleMediaPlayerState stores the volume the device reported for its media player. State messages for any other entity are ignored. The connection's
@@ -359,6 +366,18 @@ func (connection *connectionState) handleMediaPlayerState(data []byte) {
 	}
 	connection.mediaPlayerVolume = state.GetVolume()
 	connection.mediaPlayerVolumeKnown = true
+
+	// The device announces the reply before it plays it, so the change into
+	// ANNOUNCING and the one into PLAYING are the two earliest signs that the reply is
+	// reaching the speaker. The device repeats the state in every report while it stays
+	// the same, so only changes are logged.
+	if state.GetState() != connection.mediaPlayerState {
+		switch state.GetState() {
+		case api.MediaPlayerState_MEDIA_PLAYER_STATE_ANNOUNCING, api.MediaPlayerState_MEDIA_PLAYER_STATE_PLAYING:
+			logSinceSpeechEnd(connection.deviceName, "media player state changed to "+state.GetState().String(), connection.speechEndTime)
+		}
+	}
+	connection.mediaPlayerState = state.GetState()
 }
 
 // activeProviders holds the provider selection, credentials, voice, and region-specific
@@ -383,35 +402,45 @@ var webhookURL string
 // JSON-escaped transcript and the JSON-escaped name of the device that heard it.
 var webhookPayload string
 
+// pendingTTSReply is a device's pending reply stream together with the moment the VAD
+// ended the run that produced it. The audio handler logs its progress as elapsed time
+// since that moment, so the time has to be stored and handed over with the stream: the
+// handler runs on another goroutine, and a time kept separately could belong to a newer
+// reply than the stream it is logged against.
+type pendingTTSReply struct {
+	stream        io.ReadCloser
+	speechEndTime time.Time
+}
+
 // pendingTTSStreams holds, per device name, the response body of the most recently
 // started TTS request for that device, waiting for it to fetch the stream from
 // /tts/<device-name>.mp3. It is protected by ttsStreamsMutex.
-var pendingTTSStreams = map[string]io.ReadCloser{}
+var pendingTTSStreams = map[string]pendingTTSReply{}
 var ttsStreamsMutex sync.Mutex
 
 // setPendingTTSStream makes stream the one TTS stream the named device may fetch. A
 // stream that was never fetched is closed here because the device plays every reply
 // through its single URL, so an unread body would otherwise leak its connection until
 // it timed out.
-func setPendingTTSStream(deviceName string, stream io.ReadCloser) {
+func setPendingTTSStream(deviceName string, stream io.ReadCloser, speechEndTime time.Time) {
 	ttsStreamsMutex.Lock()
 	previous := pendingTTSStreams[deviceName]
-	pendingTTSStreams[deviceName] = stream
+	pendingTTSStreams[deviceName] = pendingTTSReply{stream: stream, speechEndTime: speechEndTime}
 	ttsStreamsMutex.Unlock()
-	if previous != nil {
-		previous.Close()
+	if previous.stream != nil {
+		previous.stream.Close()
 	}
 }
 
-// takePendingTTSStream returns the named device's pending TTS stream and clears it, so
-// a second fetch of the device's URL cannot replay audio it already started playing. It
-// returns nil when the device has no pending stream.
-func takePendingTTSStream(deviceName string) io.ReadCloser {
+// takePendingTTSStream returns the named device's pending reply and clears it, so a
+// second fetch of the device's URL cannot replay audio it already started playing. The
+// stream is nil when the device has no pending stream.
+func takePendingTTSStream(deviceName string) pendingTTSReply {
 	ttsStreamsMutex.Lock()
 	defer ttsStreamsMutex.Unlock()
-	stream := pendingTTSStreams[deviceName]
+	reply := pendingTTSStreams[deviceName]
 	delete(pendingTTSStreams, deviceName)
-	return stream
+	return reply
 }
 
 // discardPendingTTSStream closes the named device's stream unless the audio handler has
@@ -422,13 +451,26 @@ func discardPendingTTSStream(deviceName string, stream io.ReadCloser) {
 		return
 	}
 	ttsStreamsMutex.Lock()
-	if pendingTTSStreams[deviceName] != stream {
+	if pendingTTSStreams[deviceName].stream != stream {
 		ttsStreamsMutex.Unlock()
 		return
 	}
 	delete(pendingTTSStreams, deviceName)
 	ttsStreamsMutex.Unlock()
 	stream.Close()
+}
+
+// logSinceSpeechEnd logs one step of a device's reply pipeline as elapsed time since
+// the end of speech of the run it belongs to. message completes the line. A zero
+// speechEndTime means the device has not finished a run since the connection opened
+// (a media player state report can arrive before the first one), which is said as is
+// rather than as a duration measured from the zero time.
+func logSinceSpeechEnd(deviceName string, message string, speechEndTime time.Time) {
+	if speechEndTime.IsZero() {
+		log.Printf("device %s: %s, end of speech time unknown", deviceName, message)
+		return
+	}
+	log.Printf("device %s: %s, %s after end of speech", deviceName, message, time.Since(speechEndTime).Round(time.Millisecond))
 }
 
 // webhookClient is used for the main webhook. The amoledesp32 client cancels a run when
@@ -1195,6 +1237,10 @@ func releaseDeviceName(name string) {
 }
 
 func main() {
+	// Several devices log at once, so the per-step timings only read correctly against
+	// each other when the timestamp can order lines that share a second.
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
 	// Parse CLI flags before anything else so that -shortcuts, -record-dir, and
 	// -settings are available during startup.
 	flag.StringVar(&shortcutsFilePath, "shortcuts", "", "path to shortcuts JSON file ([regex, url] pairs)")
@@ -2575,6 +2621,13 @@ func postWebhook(transcript string, deviceName string) (string, error) {
 // it plays errorURL with a VOICE_ASSISTANT_ERROR event. On the first write error, it stops
 // sending further events and returns immediately.
 func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
+	// This is the moment the VAD ended the run, and every timing line of the run
+	// measures from here: the device only starts fetching and playing the reply once
+	// the later events have reached it, so the gaps between those lines show where
+	// the wait for the reply is spent.
+	speechEndTime := time.Now()
+	connection.speechEndTime = speechEndTime
+
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_VAD_END, nil); err != nil {
 		return err
 	}
@@ -2625,7 +2678,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 	}
 
-	log.Printf("transcript: %q", transcript)
+	logSinceSpeechEnd(connection.deviceName, fmt.Sprintf("transcript received: %q", transcript), speechEndTime)
 
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_END, []*api.VoiceAssistantEventData{
 		{Name: "text", Value: transcript},
@@ -2657,7 +2710,9 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return playTone(writer, ttsURL)
 	}
 
+	webhookStart := time.Now()
 	responseText, err := postWebhook(transcript, connection.deviceName)
+	logSinceSpeechEnd(connection.deviceName, fmt.Sprintf("webhook done in %s", time.Since(webhookStart).Round(time.Millisecond)), speechEndTime)
 	if err != nil {
 		log.Printf("postWebhook error: %v", err)
 		return sendPipelineError(writer, err.Error(), errorURL)
@@ -2667,11 +2722,13 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	var pendingStream io.ReadCloser
 	continueConversation := isQuestion(responseText)
 	if responseText != "" {
+		ttsRequestStart := time.Now()
 		stream, err := openTTSSpeechStream(responseText)
 		if err != nil {
 			log.Printf("openTTSSpeechStream error, falling back to tone.wav: %v", err)
 		} else {
-			setPendingTTSStream(connection.deviceName, stream)
+			logSinceSpeechEnd(connection.deviceName, fmt.Sprintf("TTS response headers received, TTS request took %s", time.Since(ttsRequestStart).Round(time.Millisecond)), speechEndTime)
+			setPendingTTSStream(connection.deviceName, stream, speechEndTime)
 			connection.publishedTTSStream = stream
 			pendingStream = stream
 			playbackURL = ttsResponseURL
@@ -2707,6 +2764,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	}); err != nil {
 		return err
 	}
+	logSinceSpeechEnd(connection.deviceName, "TTS_END sent", speechEndTime)
 	pendingStream = nil
 	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 }
@@ -2925,11 +2983,14 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	stream := takePendingTTSStream(strings.TrimSuffix(file, ".mp3"))
+	deviceName := strings.TrimSuffix(file, ".mp3")
+	reply := takePendingTTSStream(deviceName)
+	stream := reply.stream
 	if stream == nil {
 		http.NotFound(w, r)
 		return
 	}
+	logSinceSpeechEnd(deviceName, "device fetch started", reply.speechEndTime)
 	defer stream.Close()
 
 	// The handler can block in Read until ElevenLabs produces more audio, so closing the
@@ -2942,12 +3003,17 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 	flusher, _ := w.(http.Flusher)
 
 	buffer := make([]byte, 32*1024)
+	written := 0
 	for {
 		read, err := stream.Read(buffer)
 		if read > 0 {
 			if _, writeErr := w.Write(buffer[:read]); writeErr != nil {
 				return
 			}
+			if written == 0 {
+				logSinceSpeechEnd(deviceName, "first audio byte written", reply.speechEndTime)
+			}
+			written += read
 			if flusher != nil {
 				flusher.Flush()
 			}
@@ -2956,6 +3022,7 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 			if err != io.EOF {
 				log.Printf("stream TTS audio: %v", err)
 			}
+			logSinceSpeechEnd(deviceName, fmt.Sprintf("last audio byte written, %d bytes in total", written), reply.speechEndTime)
 			return
 		}
 	}

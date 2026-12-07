@@ -59,7 +59,7 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 	otherDeviceName := "kitchen"
 	t.Cleanup(func() {
 		for _, name := range []string{deviceName, otherDeviceName} {
-			if stream := takePendingTTSStream(name); stream != nil {
+			if stream := takePendingTTSStream(name).stream; stream != nil {
 				stream.Close()
 			}
 		}
@@ -71,7 +71,7 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 		rest:    []byte("second"),
 		release: release,
 	}}
-	setPendingTTSStream(deviceName, upstream)
+	setPendingTTSStream(deviceName, upstream, time.Time{})
 
 	// The handler is registered on a ServeMux exactly as main() registers it, so the
 	// device name is taken from the real routing path rather than passed by hand.
@@ -155,9 +155,9 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 func TestHandleTTSAudio_rejectsMalformedPath(t *testing.T) {
 	deviceName := "kitchen"
 	pending := &trackedReadCloser{Reader: strings.NewReader("audio")}
-	setPendingTTSStream(deviceName, pending)
+	setPendingTTSStream(deviceName, pending, time.Time{})
 	t.Cleanup(func() {
-		if stream := takePendingTTSStream(deviceName); stream != nil {
+		if stream := takePendingTTSStream(deviceName).stream; stream != nil {
 			stream.Close()
 		}
 	})
@@ -179,7 +179,7 @@ func TestHandleTTSAudio_rejectsMalformedPath(t *testing.T) {
 		}
 	}
 
-	if stream := takePendingTTSStream(deviceName); stream != pending {
+	if stream := takePendingTTSStream(deviceName).stream; stream != pending {
 		t.Error("a malformed reply URL should leave the device's pending reply in place")
 	}
 	if pending.closed.Load() {
@@ -192,14 +192,14 @@ func TestHandleTTSAudio_rejectsMalformedPath(t *testing.T) {
 func TestSetPendingTTSStream_closesReplacedStream(t *testing.T) {
 	deviceName := "kitchen"
 	t.Cleanup(func() {
-		if stream := takePendingTTSStream(deviceName); stream != nil {
+		if stream := takePendingTTSStream(deviceName).stream; stream != nil {
 			stream.Close()
 		}
 	})
 
 	unread := &trackedReadCloser{Reader: strings.NewReader("old")}
-	setPendingTTSStream(deviceName, unread)
-	setPendingTTSStream(deviceName, io.NopCloser(strings.NewReader("new")))
+	setPendingTTSStream(deviceName, unread, time.Time{})
+	setPendingTTSStream(deviceName, io.NopCloser(strings.NewReader("new")), time.Time{})
 
 	if !unread.closed.Load() {
 		t.Error("replacing an unread TTS stream should close it")
@@ -208,16 +208,16 @@ func TestSetPendingTTSStream_closesReplacedStream(t *testing.T) {
 	// Replies are per device, so a reply prepared for another device must not touch this
 	// device's unread stream.
 	stillUnread := &trackedReadCloser{Reader: strings.NewReader("mine")}
-	setPendingTTSStream(deviceName, stillUnread)
+	setPendingTTSStream(deviceName, stillUnread, time.Time{})
 	otherUnread := &trackedReadCloser{Reader: strings.NewReader("other")}
-	setPendingTTSStream("living room", otherUnread)
+	setPendingTTSStream("living room", otherUnread, time.Time{})
 	if stillUnread.closed.Load() {
 		t.Error("a reply for another device should not close this device's unread stream")
 	}
-	if stream := takePendingTTSStream(deviceName); stream != stillUnread {
+	if stream := takePendingTTSStream(deviceName).stream; stream != stillUnread {
 		t.Error("this device's pending stream should be kept apart from the other device's reply")
 	}
-	if stream := takePendingTTSStream("living room"); stream != otherUnread {
+	if stream := takePendingTTSStream("living room").stream; stream != otherUnread {
 		t.Error("the other device's pending stream should be kept apart from this device's")
 	}
 	otherUnread.Close()
