@@ -38,7 +38,7 @@ func TestHandleVoiceAssistantAudio_inactivePipelineIgnored(t *testing.T) {
 	conn := &nullConn{}
 	pipeline := &pipelineState{active: false}
 
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0x01, 0x02}), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0x01, 0x02}), pipeline, &connectionState{}, "", "", "")
 
 	if pipeline.vadStartSent {
 		t.Error("vadStartSent should remain false when pipeline is inactive")
@@ -58,7 +58,7 @@ func TestHandleVoiceAssistantAudio_accumulatesWithinWindow(t *testing.T) {
 	}
 
 	chunk := []byte{0xAA, 0xBB, 0xCC}
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, &connectionState{}, "", "", "")
 
 	if !pipeline.active {
 		t.Error("pipeline should still be active within the capture window")
@@ -85,7 +85,7 @@ func TestHandleVoiceAssistantAudio_lateFirstChunkKeepsPreSpeechWindowActive(t *t
 	}
 
 	// A partial frame avoids running the VAD, which is irrelevant to the timeout check.
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, makeZeroFrame(500)), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, makeZeroFrame(500)), pipeline, &connectionState{}, "", "", "")
 
 	if !pipeline.active {
 		t.Error("pipeline should stay active: pre-speech timeout is measured from the first audio chunk")
@@ -106,7 +106,7 @@ func TestHandleVoiceAssistantAudio_windowElapsedFinalises(t *testing.T) {
 	}
 
 	chunk := []byte{0x01, 0x02}
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, &connectionState{}, "", "", "")
 
 	if pipeline.active {
 		t.Error("pipeline should be inactive after the capture window elapses")
@@ -120,7 +120,7 @@ func TestHandleVoiceAssistantAudio_stragglersIgnoredAfterFinalise(t *testing.T) 
 	// Simulate a pipeline that was already finalised.
 	pipeline := &pipelineState{active: false}
 
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0xFF}), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0xFF}), pipeline, &connectionState{}, "", "", "")
 
 	if len(pipeline.audioBuffer) != 0 {
 		t.Errorf("straggler audio should not be buffered, got %d bytes", len(pipeline.audioBuffer))
@@ -128,10 +128,13 @@ func TestHandleVoiceAssistantAudio_stragglersIgnoredAfterFinalise(t *testing.T) 
 }
 
 // TestHandleVoiceAssistantRequest_startTrue verifies that a start=true request
-// initialises the pipeline state correctly.
+// initialises the pipeline state correctly and that the per-run reset keeps the
+// connection's detector, since the detector would otherwise be lost after the first run.
 func TestHandleVoiceAssistantRequest_startTrue(t *testing.T) {
 	conn := &nullConn{}
+	detector := newTestDetector(t)
 	pipeline := &pipelineState{}
+	connection := &connectionState{detector: detector}
 
 	requestData, err := proto.Marshal(&api.VoiceAssistantRequest{Start: true})
 	if err != nil {
@@ -139,7 +142,7 @@ func TestHandleVoiceAssistantRequest_startTrue(t *testing.T) {
 	}
 
 	before := time.Now()
-	handleVoiceAssistantRequest(conn, requestData, pipeline)
+	handleVoiceAssistantRequest(conn, requestData, pipeline, connection)
 	after := time.Now()
 
 	if !pipeline.active {
@@ -148,30 +151,40 @@ func TestHandleVoiceAssistantRequest_startTrue(t *testing.T) {
 	if pipeline.startTime.Before(before) || pipeline.startTime.After(after) {
 		t.Errorf("startTime %v not in expected range [%v, %v]", pipeline.startTime, before, after)
 	}
+	if connection.detector != detector {
+		t.Error("the connection's VAD detector should survive the start of a run")
+	}
 }
 
 // TestHandleVoiceAssistantRequest_startFalse verifies that a start=false request
-// resets the pipeline state.
+// resets the pipeline state without dropping the state that belongs to the connection
+// rather than to the cancelled run.
 func TestHandleVoiceAssistantRequest_startFalse(t *testing.T) {
 	conn := &nullConn{}
+	detector := newTestDetector(t)
 	pipeline := &pipelineState{
 		active:       true,
 		vadStartSent: true,
 		audioBuffer:  []byte{0x01},
 	}
+	connection := &connectionState{detector: detector, deviceName: "kitchen"}
 
 	requestData, err := proto.Marshal(&api.VoiceAssistantRequest{Start: false})
 	if err != nil {
 		t.Fatalf("marshal VoiceAssistantRequest: %v", err)
 	}
 
-	handleVoiceAssistantRequest(conn, requestData, pipeline)
+	handleVoiceAssistantRequest(conn, requestData, pipeline, connection)
 
 	if pipeline.active {
 		t.Error("pipeline should be inactive after start=false")
 	}
 	if len(pipeline.audioBuffer) != 0 {
 		t.Errorf("audioBuffer should be cleared after start=false, got %d bytes", len(pipeline.audioBuffer))
+	}
+	if connection.detector != detector || connection.deviceName != "kitchen" {
+		t.Errorf("the detector and device name should survive the reset, got detector=%v deviceName=%q",
+			connection.detector, connection.deviceName)
 	}
 }
 
@@ -191,7 +204,7 @@ func TestHandleVoiceAssistantAudio_vadFrameBufferingCarriesRemainder(t *testing.
 
 	// Send 500 bytes — less than one full VAD window (1024 bytes).
 	chunk := makeZeroFrame(500)
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, chunk), pipeline, &connectionState{}, "", "", "")
 
 	if !pipeline.active {
 		t.Error("pipeline should still be active: no full VAD window processed yet")
@@ -209,11 +222,12 @@ func TestHandleVoiceAssistantAudio_silenceBeforeSpeechDoesNotFinalise(t *testing
 		active:    true,
 		startTime: time.Now(),
 	}
+	connection := &connectionState{detector: newTestDetector(t)}
 
 	// Send enough silence to trigger more than silenceFramesRequired Detect calls, but
 	// no speech first. Each Detect call consumes vadFrameSize bytes.
 	silenceData := makeZeroFrame(vadFrameSize * (silenceFramesRequired + 5))
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, silenceData), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, silenceData), pipeline, connection, "", "", "")
 
 	if !pipeline.active {
 		t.Error("pipeline should not be finalised by silence before any speech is detected")
@@ -238,11 +252,12 @@ func TestHandleVoiceAssistantAudio_vadEndOfSpeechFinalises(t *testing.T) {
 		// Already at silenceFramesRequired-1 so one more Detect call tips it over.
 		consecutiveSilenceFrames: silenceFramesRequired - 1,
 	}
+	connection := &connectionState{detector: newTestDetector(t)}
 
 	// One complete VAD frame (vadFrameSize) of silence should push
 	// consecutiveSilenceFrames to the threshold and finalise the pipeline.
 	silenceData := makeZeroFrame(vadFrameSize)
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, silenceData), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, silenceData), pipeline, connection, "", "", "")
 
 	if pipeline.active {
 		t.Error("pipeline should be finalised after reaching the silence threshold")
@@ -302,10 +317,11 @@ func TestHandleRecordingAudio_interUtteranceSilenceTimeout(t *testing.T) {
 		active:    true,
 		startTime: time.Now().Add(-(interUtteranceSilenceTimeout + time.Millisecond)),
 	}
+	connection := &connectionState{}
 
 	// Send a small silent chunk — not enough to trigger VAD speech detection.
 	chunk := makeZeroFrame(32)
-	handleRecordingAudio(conn, marshalAudioChunk(t, chunk), pipeline)
+	handleRecordingAudio(conn, marshalAudioChunk(t, chunk), pipeline, connection)
 
 	if pipeline.active {
 		t.Error("pipeline should be inactive after inter-utterance silence timeout")
@@ -322,7 +338,7 @@ func TestHandleRecordingAudio_inactivePipelineIgnoredByParent(t *testing.T) {
 	conn := &nullConn{}
 	pipeline := &pipelineState{active: false}
 
-	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0x01, 0x02}), pipeline, "", "", "")
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, []byte{0x01, 0x02}), pipeline, &connectionState{}, "", "", "")
 
 	if len(pipeline.audioBuffer) != 0 {
 		t.Errorf("audioBuffer should be empty when pipeline is inactive, got %d bytes", len(pipeline.audioBuffer))
@@ -341,7 +357,7 @@ func TestHandleVoiceAssistantRequest_decodeErrorStopsWorker(t *testing.T) {
 	}
 
 	// 0x08 is a field-1 varint tag with no value, which cannot be a valid request.
-	handleVoiceAssistantRequest(conn, []byte{0x08}, pipeline)
+	handleVoiceAssistantRequest(conn, []byte{0x08}, pipeline, &connectionState{})
 
 	if !stopped {
 		t.Error("the previous run's STT worker was not stopped")

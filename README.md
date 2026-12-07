@@ -2,7 +2,7 @@
 
 A standalone Go server that replaces Home Assistant as the voice pipeline
 backend for the [Home Assistant Voice PE](https://www.home-assistant.io/voice-pe/)
-device. It connects directly to the device over the ESPHome native API,
+device. It connects directly to each device over the ESPHome native API,
 captures microphone audio, transcribes it with the selected STT provider
 (ElevenLabs or Soniox), posts the transcript to a webhook (e.g. a chatbot), and
 plays back the TTS response.
@@ -13,7 +13,7 @@ plays back the TTS response.
 - Docker
 - An ElevenLabs or Soniox API key for whichever speech providers you select
 - A webhook URL that accepts a JSON POST and returns a response
-- The Voice PE device on the same network, reachable on port 6053
+- One or more Voice PE devices on the same network, reachable on port 6053
 
 
 ## Preparing the Voice PE firmware
@@ -48,14 +48,37 @@ lines. Then re-flash the firmware to the device.
 | `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
 | `WEBHOOK_URL`        | Yes      | URL to POST transcripts to (receives JSON, returns JSON)                                       |
-| `WEBHOOK_PAYLOAD`    | Yes      | JSON template for the POST body; `$transcript` is replaced with the JSON-escaped transcript    |
-| `DEVICE_HOST`        | No       | Hostname or IP of the Voice PE device. If not set, the server discovers it via mDNS by looking for ESPHome devices named `home-assistant-voice-*`. |
+| `WEBHOOK_PAYLOAD`    | Yes      | JSON template for the POST body. `$transcript` is replaced with the JSON-escaped transcript and `$device` with the JSON-escaped name of the device that heard it. |
+| `DEVICE_HOST`        | No       | Comma-separated list of Voice PE hostnames or IPs, for example `voice-kitchen.local,192.168.1.20`. If not set, the server discovers devices via mDNS. See [Multiple devices](#multiple-devices). |
 | `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs (HTTP Basic Auth).                           |
 | `STT_LANGUAGE`       | No       | STT language code, used by both providers. Defaults to `en`.                                   |
 | `TTS_SPEED`          | No       | TTS playback speed for both providers. Defaults to `1.0`. ElevenLabs accepts `0.7` to `1.2`, Soniox `0.7` to `1.3`. The server does not check the range: with an out-of-range value, every reply fails and the device plays the error tone. |
 
 You can use a `.envrc` file with [direnv](https://direnv.net/) to set these
 automatically.
+
+### Multiple devices
+
+The server connects to every device it knows about at the same time, and each
+device runs its own pipeline: a wake word on one device does not affect the
+others, and a device that goes offline is reconnected without interrupting
+them. Shortcuts, settings and the webhook are shared by all devices.
+
+There are two ways to tell the server which devices to use:
+
+- **`DEVICE_HOST` set:** the server connects to each listed host and keeps
+  reconnecting to each one on its own, with a delay that grows up to 60 seconds
+  between failed attempts.
+- **`DEVICE_HOST` not set:** the server browses mDNS about every 35 seconds
+  for ESPHome devices whose hostname starts with `home-assistant-voice-`, and
+  connects to each one it finds that it is not already connected to. A device
+  that goes offline is reconnected by the next browse that finds it, at
+  whichever address it then has. A browse that finds nothing is not an error;
+  the server keeps looking.
+
+Each device is known by its ESPHome name, the `name` in the device's ESPHome
+configuration. Two connected devices must not share a name: the server refuses
+the connection of the second one and retries later.
 
 ### Speech providers
 
@@ -232,9 +255,13 @@ docker run --network host \
   -shortcuts /app/shortcuts.json
 ```
 
-`--network host` is required so that mDNS discovery works and so the device
+`--network host` is required so that mDNS discovery works and so the devices
 can reach the HTTP server. If you want to skip discovery, set `DEVICE_HOST` to
-the hostname or IP of the device.
+the hostnames or IPs of your devices, comma separated:
+
+```
+-e DEVICE_HOST=voice-kitchen.local,192.168.1.20
+```
 
 ### From source
 
@@ -248,12 +275,13 @@ it in the working directory before running.
 
 The server will:
 
-1. Connect to the device on port 6053.
-2. Start an HTTP server on port 8085 to serve audio files to the device.
+1. Connect to each device on port 6053.
+2. Start an HTTP server on port 8085 to serve audio files to the devices.
 3. Subscribe to voice assistant events and handle the full pipeline.
 
 Say the wake word, and the server will capture your speech, transcribe it,
-send it to the webhook, and play the response back through the device.
+send it to the webhook, and play the response back through the device you
+spoke to.
 
 
 ## Running tests
@@ -268,7 +296,11 @@ go test ./...
 The server POSTs the body defined by `WEBHOOK_PAYLOAD` to `WEBHOOK_URL`. Before
 sending, the literal string `$transcript` in the template is replaced with the
 actual transcript, JSON-escaped so that embedded quotes, backslashes, newlines,
-and other control characters do not break the JSON structure.
+and other control characters do not break the JSON structure. The literal string
+`$device` is replaced the same way with the name of the device that heard the
+transcript, so one webhook can tell which device a request came from. Every
+occurrence of each placeholder is replaced. A template without `$device` works
+as before.
 
 For example, with the default template:
 
@@ -290,3 +322,7 @@ The webhook should return JSON with a `response` field:
 
 If the response is empty or missing, the server plays the confirmation tone
 instead of TTS audio.
+
+When there is a response, the server streams the synthesized audio to the
+device from `http://<server>:8085/tts/<device-name>.mp3`, one URL per device
+that holds that device's latest reply.

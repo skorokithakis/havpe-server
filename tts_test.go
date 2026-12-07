@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,12 +49,19 @@ func (reader *gatedReader) Read(buffer []byte) (int, error) {
 }
 
 // TestHandleTTSAudio_streamsBeforeUpstreamFinishes verifies that the handler forwards
-// each chunk as it arrives instead of buffering the whole upstream body, and that the
-// stream is one-shot: the handler closes it, and a second fetch gets a 404.
+// each chunk as it arrives instead of buffering the whole upstream body, that the reply
+// is served only to the device it was prepared for, and that the stream is one-shot:
+// the handler closes it, and a second fetch gets a 404.
 func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
+	// The space forces the URL to be escaped, which is how a device name with a friendly
+	// spelling travels through the device-facing reply URL.
+	deviceName := "living room"
+	otherDeviceName := "kitchen"
 	t.Cleanup(func() {
-		if stream := takePendingTTSStream(); stream != nil {
-			stream.Close()
+		for _, name := range []string{deviceName, otherDeviceName} {
+			if stream := takePendingTTSStream(name); stream != nil {
+				stream.Close()
+			}
 		}
 	})
 
@@ -63,16 +71,35 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 		rest:    []byte("second"),
 		release: release,
 	}}
-	setPendingTTSStream(upstream)
+	setPendingTTSStream(deviceName, upstream)
 
-	server := httptest.NewServer(http.HandlerFunc(handleTTSAudio))
+	// The handler is registered on a ServeMux exactly as main() registers it, so the
+	// device name is taken from the real routing path rather than passed by hand.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tts/{file}", handleTTSAudio)
+	server := httptest.NewServer(mux)
 	defer server.Close()
+	replyURL := server.URL + "/tts/" + url.PathEscape(deviceName) + ".mp3"
 
-	response, err := server.Client().Get(server.URL + "/tts.mp3")
+	// A fetch for a device with nothing waiting must be a 404 that leaves the other
+	// device's reply in place for the device it belongs to.
+	other, err := server.Client().Get(server.URL + "/tts/" + url.PathEscape(otherDeviceName) + ".mp3")
 	if err != nil {
-		t.Fatalf("GET /tts.mp3: %v", err)
+		t.Fatalf("GET reply of other device: %v", err)
+	}
+	other.Body.Close()
+	if other.StatusCode != http.StatusNotFound {
+		t.Errorf("fetch for device without a pending reply: got %d, want %d", other.StatusCode, http.StatusNotFound)
+	}
+
+	response, err := server.Client().Get(replyURL)
+	if err != nil {
+		t.Fatalf("GET %s: %v", replyURL, err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s: got status %d, want %d", replyURL, response.StatusCode, http.StatusOK)
+	}
 
 	if got := response.Header.Get("Content-Type"); got != "audio/mpeg" {
 		t.Errorf("Content-Type: got %q, want %q", got, "audio/mpeg")
@@ -112,9 +139,9 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 		t.Error("handler should close the TTS stream when the transfer ends")
 	}
 
-	second, err := server.Client().Get(server.URL + "/tts.mp3")
+	second, err := server.Client().Get(replyURL)
 	if err != nil {
-		t.Fatalf("second GET /tts.mp3: %v", err)
+		t.Fatalf("second GET %s: %v", replyURL, err)
 	}
 	defer second.Body.Close()
 	if second.StatusCode != http.StatusNotFound {
@@ -122,22 +149,78 @@ func TestHandleTTSAudio_streamsBeforeUpstreamFinishes(t *testing.T) {
 	}
 }
 
+// TestHandleTTSAudio_rejectsMalformedPath verifies that a reply URL without the
+// ".mp3" suffix is a 404 that leaves the device's pending reply untouched, so a request
+// that never could have played audio does not consume the reply.
+func TestHandleTTSAudio_rejectsMalformedPath(t *testing.T) {
+	deviceName := "kitchen"
+	pending := &trackedReadCloser{Reader: strings.NewReader("audio")}
+	setPendingTTSStream(deviceName, pending)
+	t.Cleanup(func() {
+		if stream := takePendingTTSStream(deviceName); stream != nil {
+			stream.Close()
+		}
+	})
+
+	// Registered with the same pattern as main() so the routing is covered as well.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/tts/{file}", handleTTSAudio)
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	for _, path := range []string{"/tts/kitchen", "/tts/kitchen.wav", "/tts/kitchen.mp3/x", "/tts/"} {
+		response, err := server.Client().Get(server.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusNotFound {
+			t.Errorf("GET %s: got status %d, want %d", path, response.StatusCode, http.StatusNotFound)
+		}
+	}
+
+	if stream := takePendingTTSStream(deviceName); stream != pending {
+		t.Error("a malformed reply URL should leave the device's pending reply in place")
+	}
+	if pending.closed.Load() {
+		t.Error("a malformed reply URL should not close the device's pending reply")
+	}
+}
+
 // TestSetPendingTTSStream_closesReplacedStream verifies that opening a new TTS stream
 // closes one the device never fetched, so abandoned response bodies do not leak.
 func TestSetPendingTTSStream_closesReplacedStream(t *testing.T) {
+	deviceName := "kitchen"
 	t.Cleanup(func() {
-		if stream := takePendingTTSStream(); stream != nil {
+		if stream := takePendingTTSStream(deviceName); stream != nil {
 			stream.Close()
 		}
 	})
 
 	unread := &trackedReadCloser{Reader: strings.NewReader("old")}
-	setPendingTTSStream(unread)
-	setPendingTTSStream(io.NopCloser(strings.NewReader("new")))
+	setPendingTTSStream(deviceName, unread)
+	setPendingTTSStream(deviceName, io.NopCloser(strings.NewReader("new")))
 
 	if !unread.closed.Load() {
 		t.Error("replacing an unread TTS stream should close it")
 	}
+
+	// Replies are per device, so a reply prepared for another device must not touch this
+	// device's unread stream.
+	stillUnread := &trackedReadCloser{Reader: strings.NewReader("mine")}
+	setPendingTTSStream(deviceName, stillUnread)
+	otherUnread := &trackedReadCloser{Reader: strings.NewReader("other")}
+	setPendingTTSStream("living room", otherUnread)
+	if stillUnread.closed.Load() {
+		t.Error("a reply for another device should not close this device's unread stream")
+	}
+	if stream := takePendingTTSStream(deviceName); stream != stillUnread {
+		t.Error("this device's pending stream should be kept apart from the other device's reply")
+	}
+	if stream := takePendingTTSStream("living room"); stream != otherUnread {
+		t.Error("the other device's pending stream should be kept apart from this device's")
+	}
+	otherUnread.Close()
 }
 
 // capturedTTSRequest is what the fake Soniox TTS server saw.
@@ -234,5 +317,86 @@ func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the TTS request")
+	}
+}
+
+// TestPostWebhook_substitutesPlaceholders verifies that $device and $transcript reach
+// the webhook as JSON-escaped values whatever characters they contain, that a payload
+// without $device still works, and that the literal text "$device" spoken by the user is
+// not mistaken for the placeholder.
+func TestPostWebhook_substitutesPlaceholders(t *testing.T) {
+	originalURL := webhookURL
+	originalPayload := webhookPayload
+	t.Cleanup(func() {
+		webhookURL = originalURL
+		webhookPayload = originalPayload
+	})
+
+	requestBodies := make(chan []byte, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			http.Error(writer, "read body", http.StatusInternalServerError)
+			return
+		}
+		requestBodies <- body
+		writer.Write([]byte(`{"response":"done"}`))
+	}))
+	defer server.Close()
+	webhookURL = server.URL
+
+	deviceName := `kitchen "speaker" \`
+	transcript := `turn on $device <light>`
+	tests := []struct {
+		name    string
+		payload string
+		want    map[string]string
+	}{
+		{
+			name:    "both placeholders",
+			payload: `{"device":"$device","text":"$transcript"}`,
+			want: map[string]string{
+				"device": deviceName,
+				"text":   transcript,
+			},
+		},
+		{
+			name:    "no device placeholder",
+			payload: `{"text":"$transcript","source":"havpe"}`,
+			want: map[string]string{
+				"text":   transcript,
+				"source": "havpe",
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			webhookPayload = test.payload
+			response, err := postWebhook(transcript, deviceName)
+			if err != nil {
+				t.Fatalf("postWebhook: %v", err)
+			}
+			if response != "done" {
+				t.Errorf("response: got %q, want %q", response, "done")
+			}
+
+			select {
+			case body := <-requestBodies:
+				var got map[string]string
+				if err := json.Unmarshal(body, &got); err != nil {
+					t.Fatalf("webhook body is not valid JSON (%q): %v", body, err)
+				}
+				if len(got) != len(test.want) {
+					t.Errorf("webhook body has %d fields, want %d: %s", len(got), len(test.want), body)
+				}
+				for key, want := range test.want {
+					if got[key] != want {
+						t.Errorf("webhook body field %q: got %q, want %q", key, got[key], want)
+					}
+				}
+			default:
+				t.Fatal("the webhook received no request body")
+			}
+		})
 	}
 }

@@ -260,9 +260,75 @@ const backoffInitial = 1 * time.Second
 // backoffMax is the maximum delay between reconnect attempts.
 const backoffMax = 60 * time.Second
 
-// detector is the Silero VAD instance used for end-of-speech detection. Initialized once
-// at startup by loading the ONNX model from the working directory.
-var detector *speech.Detector
+// sileroModelPath is where the Silero VAD model is loaded from at runtime. The model is
+// not embedded in the binary, so the working directory must provide it.
+const sileroModelPath = "silero_vad.onnx"
+
+// ortMutex serialises every ONNX Runtime call in the process: Infer, and also creating
+// and destroying detectors, which load and unload a model session. The detectors are
+// independent of one another and ONNX Runtime sessions can run in parallel, so the
+// reason is not the library's own state: the pinned silero-vad-go Infer() reads the
+// output probability through a pointer after it has already released the tensor that
+// owned that memory (infer_linux.go). Any ONNX Runtime call running on another
+// goroutine in that window, Infer or otherwise, could hand that memory out again before
+// the read, and the score would be garbage. With a single pipeline nothing else runs
+// there; with several devices it would. Holding this lock around every call closes the
+// window. It costs nothing noticeable, since scoring one 32 ms window takes well under a
+// millisecond and the other calls happen once per connection. Only an upgraded library
+// that fixes Infer() makes this unnecessary.
+var ortMutex sync.Mutex
+
+// newVADDetector loads the Silero VAD model into a fresh detector. The detector holds
+// the RNN state of the audio it has scored so far, which means it can only ever be used
+// by one pipeline at a time, so each device connection creates and destroys its own
+// instead of sharing one.
+func newVADDetector() (*speech.Detector, error) {
+	ortMutex.Lock()
+	defer ortMutex.Unlock()
+
+	detector, err := speech.NewDetector(speech.DetectorConfig{
+		ModelPath:            sileroModelPath,
+		SampleRate:           16000,
+		Threshold:            0.5,
+		MinSilenceDurationMs: 800,
+		SpeechPadMs:          30,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create Silero VAD detector: %w", err)
+	}
+	return detector, nil
+}
+
+// destroyVADDetector releases a detector's ONNX Runtime session and environment. The
+// detector must not be used afterwards.
+func destroyVADDetector(detector *speech.Detector) error {
+	ortMutex.Lock()
+	defer ortMutex.Unlock()
+
+	return detector.Destroy()
+}
+
+// connectionState holds what belongs to the device connection rather than to a single
+// pipeline run: the VAD detector, the device name and the TTS reply the device was last
+// pointed at. handleConnection creates it and hands it to the pipeline handlers next to
+// the per-run pipelineState. Nothing in it lives in pipelineState because that value is
+// replaced wholesale at the start and end of every run, and a field that has to be
+// copied across each of those replacements by hand is one forgotten copy away from
+// being lost.
+type connectionState struct {
+	// detector is this connection's Silero VAD instance. Its RNN state is what gets
+	// reset at the start of each run; the instance itself is owned by handleConnection.
+	detector *speech.Detector
+	// deviceName is the ESPHome name of the device this connection serves. It tells
+	// the device's pending TTS reply apart from other devices' and fills the webhook's
+	// $device placeholder.
+	deviceName string
+	// publishedTTSStream is the reply stream this connection most recently published
+	// for its device with setPendingTTSStream. It is kept so the stream can be closed
+	// when the connection ends if the device never fetched it, which discardPendingTTSStream
+	// decides by comparing it with what is still pending for the device.
+	publishedTTSStream io.ReadCloser
+}
 
 // activeProviders holds the provider selection, credentials, voice, and region-specific
 // endpoints resolved from the environment at startup. Its zero value uses the ElevenLabs
@@ -282,51 +348,55 @@ func sttAPIKey() string {
 var webhookURL string
 
 // webhookPayload is the JSON template for the webhook POST body, read from WEBHOOK_PAYLOAD at startup.
-// The literal string $transcript is replaced at call time with the JSON-escaped transcript.
+// The literal strings $transcript and $device are replaced at call time with the
+// JSON-escaped transcript and the JSON-escaped name of the device that heard it.
 var webhookPayload string
 
-// ttsStream holds the response body of the most recently started TTS request, waiting
-// for the device to fetch it from /tts.mp3. It is protected by ttsStreamMutex.
-var ttsStream io.ReadCloser
-var ttsStreamMutex sync.Mutex
+// pendingTTSStreams holds, per device name, the response body of the most recently
+// started TTS request for that device, waiting for it to fetch the stream from
+// /tts/<device-name>.mp3. It is protected by ttsStreamsMutex.
+var pendingTTSStreams = map[string]io.ReadCloser{}
+var ttsStreamsMutex sync.Mutex
 
-// setPendingTTSStream makes stream the one TTS stream the device may fetch. A stream
-// that was never fetched is closed here because the device plays every reply through a
-// single URL, so an unread body would otherwise leak its connection until it timed out.
-func setPendingTTSStream(stream io.ReadCloser) {
-	ttsStreamMutex.Lock()
-	previous := ttsStream
-	ttsStream = stream
-	ttsStreamMutex.Unlock()
+// setPendingTTSStream makes stream the one TTS stream the named device may fetch. A
+// stream that was never fetched is closed here because the device plays every reply
+// through its single URL, so an unread body would otherwise leak its connection until
+// it timed out.
+func setPendingTTSStream(deviceName string, stream io.ReadCloser) {
+	ttsStreamsMutex.Lock()
+	previous := pendingTTSStreams[deviceName]
+	pendingTTSStreams[deviceName] = stream
+	ttsStreamsMutex.Unlock()
 	if previous != nil {
 		previous.Close()
 	}
 }
 
-// takePendingTTSStream returns the pending TTS stream and clears it, so a second fetch
-// of /tts.mp3 cannot replay audio the device already started playing.
-func takePendingTTSStream() io.ReadCloser {
-	ttsStreamMutex.Lock()
-	defer ttsStreamMutex.Unlock()
-	stream := ttsStream
-	ttsStream = nil
+// takePendingTTSStream returns the named device's pending TTS stream and clears it, so
+// a second fetch of the device's URL cannot replay audio it already started playing. It
+// returns nil when the device has no pending stream.
+func takePendingTTSStream(deviceName string) io.ReadCloser {
+	ttsStreamsMutex.Lock()
+	defer ttsStreamsMutex.Unlock()
+	stream := pendingTTSStreams[deviceName]
+	delete(pendingTTSStreams, deviceName)
 	return stream
 }
 
-// discardPendingTTSStream closes stream unless the /tts.mp3 handler has already taken
-// it. The handler takes the stream before reading it, so an owned stream must not be
-// closed here while it is being relayed to the device.
-func discardPendingTTSStream(stream io.ReadCloser) {
+// discardPendingTTSStream closes the named device's stream unless the audio handler has
+// already taken it. The handler takes the stream before reading it, so an owned stream
+// must not be closed here while it is being relayed to the device.
+func discardPendingTTSStream(deviceName string, stream io.ReadCloser) {
 	if stream == nil {
 		return
 	}
-	ttsStreamMutex.Lock()
-	if ttsStream != stream {
-		ttsStreamMutex.Unlock()
+	ttsStreamsMutex.Lock()
+	if pendingTTSStreams[deviceName] != stream {
+		ttsStreamsMutex.Unlock()
 		return
 	}
-	ttsStream = nil
-	ttsStreamMutex.Unlock()
+	delete(pendingTTSStreams, deviceName)
+	ttsStreamsMutex.Unlock()
 	stream.Close()
 }
 
@@ -378,8 +448,12 @@ var recordDir string
 
 // recordingFileCounter is the global sequential file number for recorded utterances.
 // It persists across pipeline triggers so that files are numbered continuously across
-// multiple wake-word activations (001.wav, 002.wav, ...).
+// multiple wake-word activations (001.wav, 002.wav, ...). Recording mode has no STT
+// worker, so it is only ever touched from the connection's read loop, but the mutex
+// keeps the next-number choice and its increment atomic should recordings ever end on
+// more than one goroutine (one per device).
 var recordingFileCounter int
+var recordingFileCounterMutex sync.Mutex
 
 // apiPassword is the password required for HTTP Basic Auth on the shortcuts CRUD
 // endpoints. Read from API_PASSWORD at startup; required when -shortcuts is set.
@@ -795,24 +869,17 @@ func tryShortcut(transcript string) (bool, error) {
 	return false, nil
 }
 
-func init() {
-	cfg := speech.DetectorConfig{
-		ModelPath:            "silero_vad.onnx",
-		SampleRate:           16000,
-		Threshold:            0.5,
-		MinSilenceDurationMs: 800,
-		SpeechPadMs:          30,
-	}
-	var err error
-	detector, err = speech.NewDetector(cfg)
-	if err != nil {
-		log.Fatalf("create Silero VAD detector: %v", err)
-	}
-}
-
 // pipelineState holds all mutable state for a single voice pipeline run.
-// It is reset at the start of each new run and zeroed when the run ends.
+// It is replaced wholesale at the start of each new run and zeroed when the run ends,
+// so it must hold nothing that outlives a run: that lives in connectionState.
 type pipelineState struct {
+	// detector is this connection's Silero VAD instance. It is not part of any single
+	// run: its RNN state is what gets reset at the start of each run, and the instance
+	// itself is owned by handleConnection. It is nil in tests that never score audio.
+	detector *speech.Detector
+	// deviceName is the ESPHome name of the device this pipeline runs for. It is needed
+	// for the webhook's $device placeholder.
+	deviceName string
 	// active is true while we are collecting audio for the current run.
 	// It is set to false after runPipelineResponse completes so that straggler
 	// audio frames arriving before the device processes RUN_END are silently dropped.
@@ -872,13 +939,13 @@ type pipelineState struct {
 // Defined as a const so it is easy to change without hunting through the code.
 const httpPort = 8085
 
-// discoverVoicePE browses for _esphomelib._tcp mDNS services for 5 seconds and returns
-// the IP address of the first entry whose hostname starts with "home-assistant-voice"
-// (case-insensitive). Returns an IP rather than a hostname because .local mDNS names
-// don't resolve inside Docker containers. If zero matching devices are found it returns
-// an error. If multiple are found it logs all of them and returns an error asking the
-// user to set DEVICE_HOST explicitly.
-func discoverVoicePE() (string, error) {
+// discoverVoicePEs browses for _esphomelib._tcp mDNS services and returns the IPv4
+// address of every entry whose hostname starts with "home-assistant-voice" (case-insensitive),
+// keyed by hostname. It returns an empty map when nothing matches: no device being
+// online right now is not a failure, the next browse may find one. It only returns an
+// error when the mDNS query itself fails. Addresses rather than hostnames are returned
+// because .local mDNS names don't resolve inside Docker containers.
+func discoverVoicePEs() (map[string]string, error) {
 	const (
 		service        = "_esphomelib._tcp"
 		browseTimeout  = 5 * time.Second
@@ -886,8 +953,10 @@ func discoverVoicePE() (string, error) {
 	)
 
 	// The entries channel must be buffered and read concurrently: the library sends
-	// to it inside Query() without closing it, so we collect in a goroutine and
-	// wait for Query to return (which it does after params.Timeout elapses).
+	// to it inside Query() without closing it, so we collect in a goroutine. It only
+	// keeps the pointers it is given and reads nothing from them, because the client
+	// may still be filling an entry in while it sends it. The entries are read once
+	// Query has returned, after which the client no longer touches them.
 	entries := make(chan *mdns.ServiceEntry, 16)
 	params := mdns.DefaultParams(service)
 	params.Entries = entries
@@ -895,56 +964,203 @@ func discoverVoicePE() (string, error) {
 
 	log.Printf("browsing for %s mDNS services for %v", service, browseTimeout)
 
-	// Keyed by trimmed hostname to de-duplicate responses from the same device
-	// arriving on multiple interfaces or as retransmissions.
-	matches := make(map[string]net.IP)
+	var received []*mdns.ServiceEntry
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for entry := range entries {
-			// entry.Host is a FQDN with a trailing dot; trim it for readability and matching.
-			host := strings.TrimSuffix(entry.Host, ".")
-			if strings.HasPrefix(strings.ToLower(host), hostnamePrefix) {
-				addr := entry.AddrV4
-				if addr == nil {
-					addr = entry.AddrV6
-				}
-				if addr == nil {
-					log.Printf("mDNS found: name=%q host=%q but no IP address, skipping", entry.Name, host)
-					continue
-				}
-				log.Printf("mDNS found: name=%q host=%q addr=%v port=%d", entry.Name, host, addr, entry.Port)
-				matches[host] = addr
-			}
+			received = append(received, entry)
 		}
 	}()
 
-	if err := mdns.Query(params); err != nil {
-		return "", fmt.Errorf("mDNS query: %w", err)
-	}
-	// Query has returned (timeout elapsed). Close entries so the collector goroutine exits.
+	queryErr := mdns.Query(params)
+	// The channel is closed and the collector waited for whether Query succeeded or
+	// not: leaving it blocked on a channel nobody sends to would leak a goroutine for
+	// every failed browse.
 	close(entries)
 	<-done
-
-	switch len(matches) {
-	case 0:
-		return "", fmt.Errorf("no %s device found via mDNS; set DEVICE_HOST to specify the host explicitly", hostnamePrefix)
-	case 1:
-		for host, addr := range matches {
-			log.Printf("discovered device: %s (%s)", host, addr)
-			// .local mDNS names don't resolve inside Docker, so return the IP address directly.
-			return addr.String(), nil
-		}
-	default:
-		log.Printf("multiple matching devices found: %v", matches)
-		var hostnames []string
-		for host := range matches {
-			hostnames = append(hostnames, host)
-		}
-		return "", fmt.Errorf("multiple %s devices found (%v); set DEVICE_HOST to specify which one to use", hostnamePrefix, hostnames)
+	if queryErr != nil {
+		return nil, fmt.Errorf("mDNS query: %w", queryErr)
 	}
-	// Unreachable, but required to satisfy the compiler.
-	return "", fmt.Errorf("no %s device found via mDNS; set DEVICE_HOST to specify the host explicitly", hostnamePrefix)
+
+	// Keyed by trimmed hostname to de-duplicate responses from the same device
+	// arriving on multiple interfaces or as retransmissions. An address may also
+	// change between responses, in which case the last one received wins.
+	devices := make(map[string]string)
+	for _, entry := range received {
+		// entry.Host is a FQDN with a trailing dot; trim it for readability and matching.
+		host := strings.TrimSuffix(entry.Host, ".")
+		if !strings.HasPrefix(strings.ToLower(host), hostnamePrefix) {
+			continue
+		}
+		// Only IPv4 addresses are used: the server listens on all interfaces, and
+		// whether the device can reach it over IPv6 depends on the network, so a
+		// device that only answers with an IPv6 address is skipped rather than
+		// connected to in a way that may not work.
+		if entry.AddrV4 == nil {
+			log.Printf("mDNS found: name=%q host=%q without an IPv4 address, skipping", entry.Name, host)
+			continue
+		}
+		log.Printf("mDNS found: name=%q host=%q addr=%v port=%d", entry.Name, host, entry.AddrV4, entry.Port)
+		devices[host] = entry.AddrV4.String()
+	}
+
+	return devices, nil
+}
+
+// discoveryInterval is how often the supervisor browses mDNS for devices that are not
+// connected.
+const discoveryInterval = 30 * time.Second
+
+// parseDeviceHosts splits the DEVICE_HOST value into one entry per device: comma
+// separated, with surrounding spaces removed and empty entries dropped. Repeated
+// entries are dropped as well, because each device gets exactly one connection
+// goroutine and a second one to the same device would only be refused as a duplicate
+// device name and retried forever.
+func parseDeviceHosts(raw string) []string {
+	seen := make(map[string]bool)
+	var hosts []string
+	for _, entry := range strings.Split(raw, ",") {
+		host := strings.TrimSpace(entry)
+		if host == "" || seen[host] {
+			continue
+		}
+		seen[host] = true
+		hosts = append(hosts, host)
+	}
+	return hosts
+}
+
+// connectDevice dials one device, runs handleConnection until the connection ends, and
+// returns its result. onConnected is passed through to handleConnection.
+func connectDevice(host string, onConnected func()) error {
+	address := net.JoinHostPort(host, "6053")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		return fmt.Errorf("dial %s: %w", address, err)
+	}
+	log.Printf("connected to %s", address)
+
+	// The device-facing URLs depend on the local address, which may differ across
+	// reconnections (e.g. if the network interface changes), and the reply URL also
+	// depends on the device name, which is only known once the handshake has told
+	// us who we are talking to. handleConnection builds them from the local IP.
+	localIP := conn.LocalAddr().(*net.TCPAddr).IP.String()
+
+	return handleConnection(conn, localIP, onConnected)
+}
+
+// connectForever connects to one configured device and keeps reconnecting to it for
+// the life of the process, independently of every other device. A failed attempt is
+// retried after a delay that doubles up to backoffMax; the delay resets once a
+// connection has completed its handshake, so a healthy device that drops is retried
+// promptly. A clean disconnect (the device asked us to leave) is retried at once.
+func connectForever(host string) {
+	backoff := backoffInitial
+	attempt := 0
+
+	for {
+		attempt++
+		log.Printf("connecting to %s (attempt %d)", host, attempt)
+
+		err := connectDevice(host, func() {
+			// Called once the handshake has completed, so the device is reachable
+			// and the next failure, whenever it comes, should start from the minimum
+			// delay again.
+			backoff = backoffInitial
+		})
+		if err != nil {
+			log.Printf("connection to %s ended with error (attempt %d): %v", host, attempt, err)
+			log.Printf("retrying %s in %v", host, backoff)
+			time.Sleep(backoff)
+			backoff = min(backoff*2, backoffMax)
+			continue
+		}
+
+		// Clean disconnect (DisconnectRequest from device): reconnect immediately.
+		// Backoff was already reset when the read loop started.
+		log.Printf("connection to %s closed cleanly, reconnecting immediately", host)
+	}
+}
+
+// superviseDiscoveredDevices browses mDNS every discoveryInterval, plus the 5 seconds a
+// browse listens for answers, and hands each device
+// it finds that is not connected to its own goroutine, which connects to the address
+// found by that browse once and exits when the connection ends. Nothing reconnects a
+// device between browses: when its goroutine exits it leaves the connected set, and the
+// next browse reconnects it at whatever address it then answers with.
+func superviseDiscoveredDevices() {
+	connected := make(map[string]bool)
+	var connectedMutex sync.Mutex
+
+	// claim marks host as connected unless it already is, and reports whether it did.
+	claim := func(host string) bool {
+		connectedMutex.Lock()
+		defer connectedMutex.Unlock()
+		if connected[host] {
+			return false
+		}
+		connected[host] = true
+		return true
+	}
+	release := func(host string) {
+		connectedMutex.Lock()
+		delete(connected, host)
+		connectedMutex.Unlock()
+	}
+
+	for {
+		devices, err := discoverVoicePEs()
+		if err != nil {
+			log.Printf("device discovery: %v", err)
+		}
+		if len(devices) == 0 {
+			// An empty list after a failed browse is the same situation as one after a
+			// successful browse that found nothing, so both are reported the same way.
+			log.Printf("device discovery found no devices, waiting %v", discoveryInterval)
+		}
+		for host, address := range devices {
+			if !claim(host) {
+				continue
+			}
+			go func() {
+				defer release(host)
+				log.Printf("connecting to discovered device %s at %s", host, address)
+				if err := connectDevice(address, nil); err != nil {
+					log.Printf("connection to discovered device %s ended with error: %v", host, err)
+				} else {
+					log.Printf("connection to discovered device %s closed cleanly", host)
+				}
+			}()
+		}
+		time.Sleep(discoveryInterval)
+	}
+}
+
+// liveDeviceNames holds the name of every device that currently has a connection. Device
+// names key the per-device TTS replies, so two live connections must never share one:
+// the second would overwrite the first device's reply and play it on the wrong device.
+// Protected by liveDeviceNamesMutex.
+var liveDeviceNames = make(map[string]bool)
+var liveDeviceNamesMutex sync.Mutex
+
+// reserveDeviceName adds name to the set of live device names and reports whether it
+// did so, which it does not if the name is already live.
+func reserveDeviceName(name string) bool {
+	liveDeviceNamesMutex.Lock()
+	defer liveDeviceNamesMutex.Unlock()
+	if liveDeviceNames[name] {
+		return false
+	}
+	liveDeviceNames[name] = true
+	return true
+}
+
+// releaseDeviceName removes name from the set of live device names.
+func releaseDeviceName(name string) {
+	liveDeviceNamesMutex.Lock()
+	delete(liveDeviceNames, name)
+	liveDeviceNamesMutex.Unlock()
 }
 
 func main() {
@@ -1086,12 +1302,6 @@ func main() {
 	http.HandleFunc("/settings", handleSettings)
 	log.Printf("settings API enabled at /settings")
 
-	defer func() {
-		if err := detector.Destroy(); err != nil {
-			log.Printf("destroy VAD detector: %v", err)
-		}
-	}()
-
 	// Serve tone.wav and error.wav from the working directory so the device can fetch them
 	// via its media player. The Content-Type header is set explicitly because http.ServeFile
 	// may sniff the wrong type for some WAV files.
@@ -1103,94 +1313,70 @@ func main() {
 		w.Header().Set("Content-Type", "audio/wav")
 		http.ServeFile(w, r, "error.wav")
 	})
-	// /tts.mp3 streams the pending TTS audio for the most recent reply. The stream is
-	// opened before the device is told to fetch this URL, so a race between write and
-	// read is not possible in normal operation; the mutex guards against any edge cases.
+	// /tts/<device-name>.mp3 streams the TTS audio pending for that device's most recent
+	// reply. A ServeMux wildcard must span a whole path segment, so the pattern cannot
+	// include the ".mp3" suffix; handleTTSAudio checks for it instead.
+	//
+	// The stream is opened before the device is told to fetch this URL, so a race
+	// between write and read is not possible in normal operation; the mutex guards
+	// against any edge cases.
 	//
 	// Caveat: the Home Assistant Voice PE (ESPHome media player) has not been tested
-	// with a chunked /tts.mp3 response. If HAVPE playback breaks, look here first.
-	http.HandleFunc("/tts.mp3", handleTTSAudio)
+	// with a chunked /tts/<device-name>.mp3 response. If HAVPE playback breaks, look here
+	// first.
+	http.HandleFunc("/tts/{file}", handleTTSAudio)
 	go func() {
-		listenAddress := fmt.Sprintf("0.0.0.0:%d", httpPort)
+		// An address without a host listens on every interface, IPv4 and IPv6 alike;
+		// binding to 0.0.0.0 would leave out the IPv6 ones.
+		listenAddress := fmt.Sprintf(":%d", httpPort)
 		log.Printf("starting HTTP server on %s", listenAddress)
 		if err := http.ListenAndServe(listenAddress, nil); err != nil {
 			log.Fatalf("HTTP server: %v", err)
 		}
 	}()
 
-	// staticHost is non-empty when DEVICE_HOST is set. In that case we skip mDNS
-	// discovery on every iteration and use the fixed address instead.
-	staticHost := os.Getenv("DEVICE_HOST")
-	if staticHost != "" {
-		log.Printf("using DEVICE_HOST=%s", staticHost)
+	// Load the model once before connecting so that a missing or unusable model stops
+	// the server at startup, as it always has. The per-connection detectors would only
+	// report the same failure as a connection error, which the connection loops retry
+	// forever. The library also leaks the native resources it had created when
+	// NewDetector fails partway, so a failing model must not be retried.
+	startupDetector, err := newVADDetector()
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if err := destroyVADDetector(startupDetector); err != nil {
+		log.Printf("destroy startup VAD detector: %v", err)
 	}
 
-	backoff := backoffInitial
-	attempt := 0
-
-	for {
-		attempt++
-
-		host := staticHost
-		if host == "" {
-			var err error
-			host, err = discoverVoicePE()
-			if err != nil {
-				log.Printf("device discovery (attempt %d): %v", attempt, err)
-				log.Printf("retrying in %v", backoff)
-				time.Sleep(backoff)
-				backoff = min(backoff*2, backoffMax)
-				continue
-			}
+	// Each device gets its own connection goroutine, so one device being unreachable
+	// or dropping never affects the others. With DEVICE_HOST set the devices are the
+	// listed hosts and each reconnects on its own; without it, devices are found by
+	// mDNS and are reconnected whenever a browse finds them missing.
+	hosts := parseDeviceHosts(os.Getenv("DEVICE_HOST"))
+	switch {
+	case len(hosts) > 0:
+		log.Printf("using DEVICE_HOST=%v", hosts)
+		for _, host := range hosts {
+			go connectForever(host)
 		}
-
-		address := host + ":6053"
-		log.Printf("connecting to %s (attempt %d)", address, attempt)
-		conn, err := net.Dial("tcp", address)
-		if err != nil {
-			log.Printf("dial %s (attempt %d): %v", address, attempt, err)
-			log.Printf("retrying in %v", backoff)
-			time.Sleep(backoff)
-			backoff = min(backoff*2, backoffMax)
-			continue
-		}
-		log.Printf("connected to %s", address)
-
-		// ttsURL and friends depend on the local address, which may differ across
-		// reconnections (e.g. if the network interface changes).
-		localIP := conn.LocalAddr().(*net.TCPAddr).IP.String()
-		ttsURL := fmt.Sprintf("http://%s:%d/tone.wav", localIP, httpPort)
-		errorURL := fmt.Sprintf("http://%s:%d/error.wav", localIP, httpPort)
-		ttsResponseURL := fmt.Sprintf("http://%s:%d/tts.mp3", localIP, httpPort)
-		log.Printf("TTS tone URL: %s", ttsURL)
-		log.Printf("TTS error URL: %s", errorURL)
-		log.Printf("TTS response URL: %s", ttsResponseURL)
-
-		if err := handleConnection(conn, ttsURL, errorURL, ttsResponseURL, func() {
-			// Called by handleConnection when the handshake completes and the read loop
-			// starts. At this point the connection is healthy, so reset the backoff so
-			// that the next failure (if any) starts from the minimum delay again.
-			log.Printf("connection healthy, resetting backoff to %v", backoffInitial)
-			backoff = backoffInitial
-		}); err != nil {
-			log.Printf("connection ended with error (attempt %d): %v", attempt, err)
-			log.Printf("retrying in %v", backoff)
-			time.Sleep(backoff)
-			backoff = min(backoff*2, backoffMax)
-		} else {
-			// Clean disconnect (DisconnectRequest from device): reconnect immediately.
-			// Backoff was already reset when the read loop started.
-			log.Printf("connection closed cleanly, reconnecting immediately")
-		}
+	default:
+		go superviseDiscoveredDevices()
 	}
+
+	// Everything runs in goroutines from here on; main must not return, or the
+	// process would exit while they are working.
+	select {}
 }
 
 // handleConnection performs the ESPHome handshake and then runs the main read loop until
 // the connection ends. It returns nil on a clean disconnect (DisconnectRequest) and a
 // non-nil error on any failure (dial error, handshake failure, read timeout, etc.).
+// localIP is the address the device should fetch audio from; the device-facing URLs are
+// built here because the reply URL embeds the device name learned during the handshake.
 // onConnected is called once the handshake completes and the read loop starts; the caller
-// uses this to reset the reconnect backoff. The caller is responsible for retrying.
-func handleConnection(conn net.Conn, ttsURL string, errorURL string, ttsResponseURL string, onConnected func()) error {
+// uses this to reset the reconnect backoff, and may pass nil when it has no use for it.
+// The caller is responsible for retrying.
+func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	defer conn.Close()
 
 	// done is closed when handleConnection returns, signalling the ping goroutine to exit.
@@ -1250,6 +1436,46 @@ func handleConnection(conn net.Conn, ttsURL string, errorURL string, ttsResponse
 	}
 	log.Printf("DeviceInfoResponse: name=%q model=%q", deviceInfoResponse.GetName(), deviceInfoResponse.GetModel())
 
+	// deviceName is the ESPHome name from HelloResponse, used as the key that tells
+	// devices apart: it identifies this connection's pending TTS reply and fills the
+	// webhook's $device placeholder. The two name fields can differ on devices that set a
+	// friendly name, so the same field must be used for everything.
+	deviceName := helloResponse.GetName()
+	if deviceName == "" {
+		return fmt.Errorf("device reported an empty name in HelloResponse")
+	}
+	// Another live connection with the same name would take over that device's TTS
+	// replies, so this connection is refused instead. The caller reconnects later,
+	// by which time the other connection may have gone.
+	if !reserveDeviceName(deviceName) {
+		return fmt.Errorf("device name %q is already connected, refusing this connection", deviceName)
+	}
+	defer releaseDeviceName(deviceName)
+
+	// The VAD detector is created per connection because it carries RNN state for the
+	// audio it has scored and therefore cannot be shared between devices. Creating it
+	// here rather than at startup means a model that fails to load is reported per
+	// connection attempt and ends that attempt instead of the process.
+	detector, err := newVADDetector()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err := destroyVADDetector(detector); err != nil {
+			log.Printf("destroy VAD detector: %v", err)
+		}
+	}()
+
+	// JoinHostPort brackets an IPv6 local address, which pasting the pieces together
+	// with ":" would not, and leaves an IPv4 one as it is.
+	baseURL := "http://" + net.JoinHostPort(localIP, strconv.Itoa(httpPort))
+	ttsURL := baseURL + "/tone.wav"
+	errorURL := baseURL + "/error.wav"
+	ttsResponseURL := baseURL + "/tts/" + url.PathEscape(deviceName) + ".mp3"
+	log.Printf("TTS tone URL: %s", ttsURL)
+	log.Printf("TTS error URL: %s", errorURL)
+	log.Printf("TTS response URL: %s", ttsResponseURL)
+
 	// Step 5: client requests entity list; device sends multiple ListEntities* messages
 	// followed by ListEntitiesDoneResponse (ID 19).
 	if err := sendMessage(lw, messageTypeListEntitiesRequest, &api.ListEntitiesRequest{}); err != nil {
@@ -1275,7 +1501,9 @@ func handleConnection(conn net.Conn, ttsURL string, errorURL string, ttsResponse
 	// reset the reconnect backoff. This must happen before the read loop so that even
 	// a connection that drops immediately after the handshake resets the backoff.
 	log.Printf("handshake complete, entering read loop")
-	onConnected()
+	if onConnected != nil {
+		onConnected()
+	}
 
 	// Start the ping goroutine after the handshake so that the device knows we are
 	// alive even during long silences (e.g. no voice activity). The goroutine exits
@@ -1303,6 +1531,14 @@ func handleConnection(conn net.Conn, ttsURL string, errorURL string, ttsResponse
 	}()
 
 	var pipeline pipelineState
+	connection := &connectionState{
+		detector:   detector,
+		deviceName: deviceName,
+	}
+
+	// A reply the device was told to fetch but never did before the connection ended
+	// would otherwise stay open until this device's next reply replaced it.
+	defer func() { discardPendingTTSStream(deviceName, connection.publishedTTSStream) }()
 
 	// The read loop can return on a device disconnect or write error while an STT worker
 	// is still dialing or streaming, so always stop it on the way out.
@@ -1332,11 +1568,11 @@ func handleConnection(conn net.Conn, ttsURL string, errorURL string, ttsResponse
 			handleDisconnectRequest(lw)
 			return nil
 		case messageTypeVoiceAssistantRequest:
-			if err := handleVoiceAssistantRequest(lw, data, &pipeline); err != nil {
+			if err := handleVoiceAssistantRequest(lw, data, &pipeline, connection); err != nil {
 				return err
 			}
 		case messageTypeVoiceAssistantAudio:
-			if err := handleVoiceAssistantAudio(lw, data, &pipeline, ttsURL, errorURL, ttsResponseURL); err != nil {
+			if err := handleVoiceAssistantAudio(lw, data, &pipeline, connection, ttsURL, errorURL, ttsResponseURL); err != nil {
 				return err
 			}
 		default:
@@ -1445,7 +1681,7 @@ func handleDisconnectRequest(writer io.Writer) {
 // pipeline run: resets the pipeline state, records the start time, sends
 // VoiceAssistantResponse with port=0 (API audio mode), and sends the RUN_START and
 // STT_START events. When start=false the device has cancelled the run; we just reset state.
-func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipelineState) error {
+func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipelineState, connection *connectionState) error {
 	var request api.VoiceAssistantRequest
 	if err := proto.Unmarshal(data, &request); err != nil {
 		log.Printf("unmarshal VoiceAssistantRequest: %v", err)
@@ -1483,7 +1719,7 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 
 	// Reset the VAD detector state so that state from a previous pipeline run does not
 	// bleed into the new one.
-	if err := detector.Reset(); err != nil {
+	if err := connection.detector.Reset(); err != nil {
 		log.Printf("reset VAD detector: %v", err)
 	}
 
@@ -1780,11 +2016,13 @@ func readSonioxSTTMessages(conn *websocket.Conn, transcriptChannel chan string) 
 // frame by frame. This relies on Infer() passing its argument to the model unchanged: if
 // a later library version prepends the context inside Infer(), the model would receive
 // 640 samples and these scores would mean nothing, so check that before any upgrade.
-func inferVADWithContext(pipeline *pipelineState, samples []float32) (float32, error) {
+func inferVADWithContext(pipeline *pipelineState, connection *connectionState, samples []float32) (float32, error) {
 	// The stored context has no spare capacity, so append copies into a fresh slice
 	// instead of writing samples into the context we are about to send.
 	modelInput := append(pipeline.vadContext[:], samples...)
-	probability, err := detector.Infer(modelInput)
+	ortMutex.Lock()
+	probability, err := connection.detector.Infer(modelInput)
+	ortMutex.Unlock()
 
 	// Advance the context even when inference fails, otherwise the next window would be
 	// scored against audio two windows old.
@@ -1798,14 +2036,14 @@ func inferVADWithContext(pipeline *pipelineState, samples []float32) (float32, e
 // pipeline is finalized when 1280ms of consecutive silence follows detected speech, or
 // when the hard audioCaptureWindow maximum is reached. Audio frames arriving when the
 // pipeline is inactive are silently ignored.
-func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipelineState, ttsURL string, errorURL string, ttsResponseURL string) error {
+func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
 	if !pipeline.active {
 		log.Printf("audio chunk received but no active pipeline, ignoring")
 		return nil
 	}
 
 	if recordDir != "" {
-		return handleRecordingAudio(writer, data, pipeline)
+		return handleRecordingAudio(writer, data, pipeline, connection)
 	}
 
 	var chunk api.VoiceAssistantAudio
@@ -1848,7 +2086,7 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 			samples[i] = float32(sample) / 32768.0
 		}
 
-		probability, err := inferVADWithContext(pipeline, samples)
+		probability, err := inferVADWithContext(pipeline, connection, samples)
 		if err != nil {
 			log.Printf("VAD infer error: %v", err)
 			continue
@@ -1892,7 +2130,7 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 				if pipeline.sttWorker != nil {
 					pipeline.sttWorker.enqueue(sttAudioItem{commit: true})
 				}
-				return runPipelineResponse(writer, pipeline, ttsURL, errorURL, ttsResponseURL)
+				return runPipelineResponse(writer, pipeline, connection, ttsURL, errorURL, ttsResponseURL)
 			}
 		}
 	}
@@ -1931,7 +2169,7 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 		if pipeline.sttWorker != nil {
 			pipeline.sttWorker.enqueue(sttAudioItem{commit: true})
 		}
-		return runPipelineResponse(writer, pipeline, ttsURL, errorURL, ttsResponseURL)
+		return runPipelineResponse(writer, pipeline, connection, ttsURL, errorURL, ttsResponseURL)
 	}
 
 	return nil
@@ -1947,7 +2185,7 @@ const interUtteranceSilenceTimeout = 5 * time.Second
 // track when speech last ended, for the inter-utterance silence timeout. The session ends
 // after 5 seconds of silence since the last end-of-speech (or since session start if no
 // speech has been detected yet).
-func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState) error {
+func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState, connection *connectionState) error {
 	var chunk api.VoiceAssistantAudio
 	if err := proto.Unmarshal(data, &chunk); err != nil {
 		log.Printf("unmarshal VoiceAssistantAudio: %v", err)
@@ -1978,7 +2216,7 @@ func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState
 			samples[i] = float32(sample) / 32768.0
 		}
 
-		probability, err := inferVADWithContext(pipeline, samples)
+		probability, err := inferVADWithContext(pipeline, connection, samples)
 		if err != nil {
 			log.Printf("VAD infer error: %v", err)
 			continue
@@ -2030,12 +2268,10 @@ func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState
 			// Only write a file if we actually captured speech. A session that times
 			// out with pure silence (e.g. accidental trigger) produces no WAV.
 			if !pipeline.lastSpeechEndTime.IsZero() {
-				filename := fmt.Sprintf("%03d.wav", recordingFileCounter+1)
-				filePath := filepath.Join(recordDir, filename)
-				if err := os.WriteFile(filePath, buildWAV(pipeline.audioBuffer), 0o644); err != nil {
-					log.Printf("write WAV file %s: %v", filePath, err)
+				filePath, err := nextRecordingPath(buildWAV(pipeline.audioBuffer))
+				if err != nil {
+					log.Printf("write WAV file: %v", err)
 				} else {
-					recordingFileCounter++
 					log.Printf("saved session recording to %s", filePath)
 				}
 			}
@@ -2050,6 +2286,21 @@ func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState
 	}
 
 	return nil
+}
+
+// nextRecordingPath writes one session recording to the next numbered file in recordDir
+// and returns its path. The counter is only advanced once the file exists, so a failed
+// write leaves its number free for the next session instead of leaving a gap.
+func nextRecordingPath(wav []byte) (string, error) {
+	recordingFileCounterMutex.Lock()
+	defer recordingFileCounterMutex.Unlock()
+
+	filePath := filepath.Join(recordDir, fmt.Sprintf("%03d.wav", recordingFileCounter+1))
+	if err := os.WriteFile(filePath, wav, 0o644); err != nil {
+		return "", fmt.Errorf("write WAV file %s: %w", filePath, err)
+	}
+	recordingFileCounter++
+	return filePath, nil
 }
 
 // buildWAV wraps raw 16-bit signed LE PCM data (16kHz, mono) in a standard RIFF/WAVE
@@ -2213,17 +2464,30 @@ func waitForTranscript(pipeline *pipelineState) (string, error) {
 	}
 }
 
-// postWebhook sends the transcript to the configured webhook URL as a JSON POST request.
-// It returns the "response" field from the JSON response body, or "" if the field is absent.
-func postWebhook(transcript string) (string, error) {
-	// json.Marshal on a string produces a quoted JSON string (e.g. `"hello \"world\""`).
-	// Stripping the surrounding quotes gives us the escaped content safe to embed in JSON.
-	escapedBytes, err := json.Marshal(transcript)
+// jsonEscape returns s as the contents of a JSON string literal, with the surrounding
+// quotes removed, so it can be substituted into a JSON template. json.Marshal on a string
+// escapes quotes, backslashes, control characters and HTML-significant characters.
+func jsonEscape(s string) string {
+	escapedBytes, err := json.Marshal(s)
 	if err != nil {
-		return "", fmt.Errorf("JSON-escape transcript: %w", err)
+		// json.Marshal only fails on invalid UTF-8 or cycles in composed values, neither of
+		// which can happen to a string, so the error path is unreachable.
+		panic(fmt.Sprintf("JSON-escape string %q: %v", s, err))
 	}
-	escaped := string(escapedBytes[1 : len(escapedBytes)-1])
-	payloadBody := strings.Replace(webhookPayload, "$transcript", escaped, 1)
+	return string(escapedBytes[1 : len(escapedBytes)-1])
+}
+
+// postWebhook sends the transcript to the configured webhook URL as a JSON POST request
+// for the device that heard it. It returns the "response" field from the JSON response
+// body, or "" if the field is absent.
+func postWebhook(transcript string, deviceName string) (string, error) {
+	// A single pass over the template means the substituted values are never
+	// rescanned: a transcript that happens to contain the literal text "$device" reaches
+	// the webhook unchanged instead of being mistaken for a placeholder.
+	payloadBody := strings.NewReplacer(
+		"$device", jsonEscape(deviceName),
+		"$transcript", jsonEscape(transcript),
+	).Replace(webhookPayload)
 
 	response, err := webhookClient.Post(webhookURL, "application/json", bytes.NewReader([]byte(payloadBody)))
 	if err != nil {
@@ -2260,7 +2524,7 @@ func postWebhook(transcript string) (string, error) {
 // device plays ttsResponseURL; otherwise the device plays ttsURL (tone.wav). On any failure
 // it plays errorURL with a VOICE_ASSISTANT_ERROR event. On the first write error, it stops
 // sending further events and returns immediately.
-func runPipelineResponse(writer io.Writer, pipeline *pipelineState, ttsURL string, errorURL string, ttsResponseURL string) error {
+func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_VAD_END, nil); err != nil {
 		return err
 	}
@@ -2357,7 +2621,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, ttsURL strin
 		return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 	}
 
-	responseText, err := postWebhook(transcript)
+	responseText, err := postWebhook(transcript, connection.deviceName)
 	if err != nil {
 		log.Printf("postWebhook error: %v", err)
 		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
@@ -2384,7 +2648,8 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, ttsURL strin
 		if err != nil {
 			log.Printf("openTTSSpeechStream error, falling back to tone.wav: %v", err)
 		} else {
-			setPendingTTSStream(stream)
+			setPendingTTSStream(connection.deviceName, stream)
+			connection.publishedTTSStream = stream
 			pendingStream = stream
 			playbackURL = ttsResponseURL
 		}
@@ -2394,7 +2659,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, ttsURL strin
 	// so the stream would sit unread until the next reply replaces it. Clearing
 	// pendingStream after a successful TTS_END hands ownership to the device and keeps
 	// this cleanup from closing the stream the handler is relaying.
-	defer func() { discardPendingTTSStream(pendingStream) }()
+	defer func() { discardPendingTTSStream(connection.deviceName, pendingStream) }()
 
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
 		return err
@@ -2416,12 +2681,21 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, ttsURL strin
 	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 }
 
-// handleTTSAudio streams the pending TTS audio to the device. The stream is copied in
-// chunks with a flush after each one so playback starts before ElevenLabs finishes
-// generating the reply, and it is closed when the transfer ends or the device
-// disconnects. A missing stream means no reply is waiting, so the request is a 404.
+// handleTTSAudio streams the pending TTS audio of the device named in the URL path
+// (/tts/<device-name>.mp3) to the device. The stream is copied in chunks with a flush
+// after each one so playback starts before the TTS provider finishes generating the
+// reply, and it is closed when the transfer ends or the device disconnects. A path
+// without the ".mp3" suffix, one that names no device, or a device with no reply waiting
+// is a 404.
 func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
-	stream := takePendingTTSStream()
+	// The mux has unescaped the segment, so a device name that needed escaping in the
+	// URL (built with url.PathEscape) arrives here in its original form.
+	file := r.PathValue("file")
+	if !strings.HasSuffix(file, ".mp3") {
+		http.NotFound(w, r)
+		return
+	}
+	stream := takePendingTTSStream(strings.TrimSuffix(file, ".mp3"))
 	if stream == nil {
 		http.NotFound(w, r)
 		return
