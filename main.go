@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"havpe-server/api"
 
@@ -2146,12 +2147,9 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 		// No transcript will ever arrive, so stop the worker now rather than leaving its
 		// socket and goroutines running until the device disconnects.
 		closeSTTWorker(pipeline)
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
-			{Name: "code", Value: "stt-no-text-recognized"},
-			{Name: "message", Value: "No speech detected"},
-		}); err != nil {
-			return err
-		}
+		// No error event is sent here: hearing nothing after the wake word is the
+		// normal outcome of an accidental trigger, and the error sound and error event
+		// would make the device announce a failure. RUN_END alone returns it to idle.
 		return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 	}
 
@@ -2607,7 +2605,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
 			return err
 		}
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_END, nil); err != nil {
+		if err := sendIntentEnd(writer, false); err != nil {
 			return err
 		}
 		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
@@ -2643,6 +2641,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 
 	playbackURL := ttsURL
 	var pendingStream io.ReadCloser
+	continueConversation := isQuestion(responseText)
 	if responseText != "" {
 		stream, err := openTTSSpeechStream(responseText)
 		if err != nil {
@@ -2664,7 +2663,14 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
 		return err
 	}
-	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_END, nil); err != nil {
+	// The conversation only continues when the reply is played: a question whose
+	// synthesis failed is followed by the tone, which gives the user nothing to answer.
+	if continueConversation && pendingStream != nil {
+		log.Printf("reply is a question, continuing the conversation")
+	} else {
+		continueConversation = false
+	}
+	if err := sendIntentEnd(writer, continueConversation); err != nil {
 		return err
 	}
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, []*api.VoiceAssistantEventData{
@@ -2679,6 +2685,55 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	}
 	pendingStream = nil
 	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+}
+
+// sendIntentEnd sends the INTENT_END event with an explicit continue_conversation value.
+//
+// The value must always be sent, including "0". ESPHome keeps its continue_conversation_
+// flag until an INTENT_END event gives it a new value: a follow-up turn is started by the
+// device itself, not by a start request that could reset it. A run that ends without an
+// INTENT_END carrying the value would therefore leave the device asking for the next
+// utterance without the wake word, over and over, even after a reply that is not a
+// question. Error paths need no INTENT_END, because the ERROR event stops the device
+// either way.
+func sendIntentEnd(writer io.Writer, continueConversation bool) error {
+	value := "0"
+	if continueConversation {
+		value = "1"
+	}
+	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_END, []*api.VoiceAssistantEventData{
+		{Name: "continue_conversation", Value: value},
+	})
+}
+
+// questionMarks are the characters that end a question. Alongside the ASCII and the
+// full-width question marks, both semicolons are accepted: Greek text asks a question
+// with the ASCII semicolon, and U+037E is the code point reserved for the same mark.
+// The cost is that an English reply that happens to end in a semicolon is treated
+// as a question as well.
+const questionMarks = "?？\u037e;"
+
+// isClosingPunctuation reports whether r may sit between a reply's question mark and the
+// end of the text: a closing bracket (Unicode category Pe), a closing quotation mark
+// (category Pf), or one of the straight quotes ASCII offers for both purposes.
+func isClosingPunctuation(r rune) bool {
+	return unicode.Is(unicode.Pe, r) || unicode.Is(unicode.Pf, r) || r == '"' || r == '\''
+}
+
+// isQuestion reports whether a webhook reply asks the user something. It looks at the
+// last character that is neither whitespace nor closing punctuation, so a question
+// wrapped in quotes or followed by a closing bracket still counts.
+func isQuestion(text string) bool {
+	runes := []rune(text)
+	for len(runes) > 0 {
+		last := runes[len(runes)-1]
+		if unicode.IsSpace(last) || isClosingPunctuation(last) {
+			runes = runes[:len(runes)-1]
+			continue
+		}
+		return strings.ContainsRune(questionMarks, last)
+	}
+	return false
 }
 
 // handleTTSAudio streams the pending TTS audio of the device named in the URL path

@@ -326,3 +326,12 @@ instead of TTS audio.
 When there is a response, the server streams the synthesized audio to the
 device from `http://<server>:8085/tts/<device-name>.mp3`, one URL per device
 that holds that device's latest reply.
+
+If the reply is a question, the device listens for an answer right after
+playing it, without waiting for the wake word. The server checks whether the
+reply ends with a question mark (`?`, `？` or `;`, the last of which covers
+Greek text), ignoring trailing whitespace, quotes and brackets, and tells the
+device to keep the conversation going. The answer is handled like any other
+utterance. Replies that are not questions, questions whose audio could not be
+synthesized, shortcut matches, empty replies and errors always end the
+conversation.
