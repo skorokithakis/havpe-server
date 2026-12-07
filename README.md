@@ -147,6 +147,21 @@ with any username and `API_PASSWORD` as the password.
 Changes are persisted to the shortcuts file immediately after each write.
 
 
+## Voice commands
+
+These commands are handled by the server itself, before shortcuts and the webhook.
+They change the volume of the device they were spoken to, and the device plays the
+confirmation tone once the command is carried out, or the error sound when the
+device has no media player, when it has not reported its volume yet (only for
+the step commands), or when the level is above 100.
+
+| Command | Effect |
+|---------|--------|
+| `volume up`, `louder` | Volume up by 10% |
+| `volume down`, `quieter`, `softer` | Volume down by 10% |
+| `volume N`, `set volume to N`, `set the volume to N` | Volume set to N%, where N is 0 to 100; `%` or `percent` may follow the number |
+| `mute`, `unmute` | Mute and unmute |
+
 ## Settings
 
 Runtime settings (currently `stt_language` and `tts_speed`) can be adjusted

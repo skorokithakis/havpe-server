@@ -34,24 +34,27 @@ import (
 // Message type IDs from the ESPHome native API proto (id) option.
 // These are not generated as constants by protoc-gen-go and must be defined manually.
 const (
-	messageTypeHelloRequest                   uint32 = 1
-	messageTypeHelloResponse                  uint32 = 2
-	messageTypeAuthenticationRequest          uint32 = 3
-	messageTypeAuthenticationResponse         uint32 = 4
-	messageTypeDisconnectRequest              uint32 = 5
-	messageTypeDisconnectResponse             uint32 = 6
-	messageTypePingRequest                    uint32 = 7
-	messageTypePingResponse                   uint32 = 8
-	messageTypeDeviceInfoRequest              uint32 = 9
-	messageTypeDeviceInfoResponse             uint32 = 10
-	messageTypeListEntitiesRequest            uint32 = 11
-	messageTypeListEntitiesDoneResponse       uint32 = 19
-	messageTypeSubscribeStatesRequest         uint32 = 20
-	messageTypeSubscribeVoiceAssistantRequest uint32 = 89
-	messageTypeVoiceAssistantRequest          uint32 = 90
-	messageTypeVoiceAssistantResponse         uint32 = 91
-	messageTypeVoiceAssistantEventResponse    uint32 = 92
-	messageTypeVoiceAssistantAudio            uint32 = 106
+	messageTypeHelloRequest                    uint32 = 1
+	messageTypeHelloResponse                   uint32 = 2
+	messageTypeAuthenticationRequest           uint32 = 3
+	messageTypeAuthenticationResponse          uint32 = 4
+	messageTypeDisconnectRequest               uint32 = 5
+	messageTypeDisconnectResponse              uint32 = 6
+	messageTypePingRequest                     uint32 = 7
+	messageTypePingResponse                    uint32 = 8
+	messageTypeDeviceInfoRequest               uint32 = 9
+	messageTypeDeviceInfoResponse              uint32 = 10
+	messageTypeListEntitiesRequest             uint32 = 11
+	messageTypeListEntitiesDoneResponse        uint32 = 19
+	messageTypeListEntitiesMediaPlayerResponse uint32 = 63
+	messageTypeMediaPlayerStateResponse        uint32 = 64
+	messageTypeMediaPlayerCommandRequest       uint32 = 65
+	messageTypeSubscribeStatesRequest          uint32 = 20
+	messageTypeSubscribeVoiceAssistantRequest  uint32 = 89
+	messageTypeVoiceAssistantRequest           uint32 = 90
+	messageTypeVoiceAssistantResponse          uint32 = 91
+	messageTypeVoiceAssistantEventResponse     uint32 = 92
+	messageTypeVoiceAssistantAudio             uint32 = 106
 )
 
 // pingInterval is how often the server proactively sends PingRequest to the device.
@@ -329,6 +332,38 @@ type connectionState struct {
 	// when the connection ends if the device never fetched it, which discardPendingTTSStream
 	// decides by comparing it with what is still pending for the device.
 	publishedTTSStream io.ReadCloser
+	// mediaPlayerKey is the key of the device's media player entity, which is how the
+	// volume commands and the volume state messages refer to it. Zero until the entity
+	// list has named one; a real key is a hash, so zero would take a collision to
+	// produce, and it stands for "the device has no media player" (or none seen yet).
+	mediaPlayerKey uint32
+	// mediaPlayerVolume is the media player's volume as last reported by the device, or
+	// as last set by a command, in the range 0.0 to 1.0. It is only meaningful while
+	// mediaPlayerVolumeKnown is true, which it is not until the device has reported the
+	// volume once.
+	mediaPlayerVolume      float32
+	mediaPlayerVolumeKnown bool
+	// mediaPlayerMuted is whether the media player is muted, from the same sources as
+	// mediaPlayerVolume.
+	mediaPlayerMuted bool
+}
+
+// handleMediaPlayerState stores the volume and mute state the device reported for its
+// media player. State messages for any other entity are ignored. The connection's
+// pipeline handlers run on the same goroutine as the read loop that calls this, so the
+// fields need no lock.
+func (connection *connectionState) handleMediaPlayerState(data []byte) {
+	var state api.MediaPlayerStateResponse
+	if err := proto.Unmarshal(data, &state); err != nil {
+		log.Printf("unmarshal MediaPlayerStateResponse: %v", err)
+		return
+	}
+	if state.GetKey() != connection.mediaPlayerKey {
+		return
+	}
+	connection.mediaPlayerVolume = state.GetVolume()
+	connection.mediaPlayerVolumeKnown = true
+	connection.mediaPlayerMuted = state.GetMuted()
 }
 
 // activeProviders holds the provider selection, credentials, voice, and region-specific
@@ -1452,6 +1487,11 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 		return fmt.Errorf("device name %q is already connected, refusing this connection", deviceName)
 	}
 	defer releaseDeviceName(deviceName)
+	// connection exists from here on, before the rest of the handshake, because the
+	// entity list read during the handshake names the media player it keeps track of.
+	connection := &connectionState{
+		deviceName: deviceName,
+	}
 
 	// The VAD detector is created per connection because it carries RNN state for the
 	// audio it has scored and therefore cannot be shared between devices. Creating it
@@ -1466,6 +1506,7 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 			log.Printf("destroy VAD detector: %v", err)
 		}
 	}()
+	connection.detector = detector
 
 	// JoinHostPort brackets an IPv6 local address, which pasting the pieces together
 	// with ":" would not, and leaves an IPv4 one as it is.
@@ -1482,7 +1523,7 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	if err := sendMessage(lw, messageTypeListEntitiesRequest, &api.ListEntitiesRequest{}); err != nil {
 		return fmt.Errorf("send ListEntitiesRequest: %w", err)
 	}
-	if err := drainEntityList(conn, lw, reader); err != nil {
+	if err := drainEntityList(conn, lw, reader, connection); err != nil {
 		return fmt.Errorf("entity list: %w", err)
 	}
 
@@ -1532,10 +1573,6 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	}()
 
 	var pipeline pipelineState
-	connection := &connectionState{
-		detector:   detector,
-		deviceName: deviceName,
-	}
 
 	// A reply the device was told to fetch but never did before the connection ended
 	// would otherwise stay open until this device's next reply replaced it.
@@ -1576,6 +1613,8 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 			if err := handleVoiceAssistantAudio(lw, data, &pipeline, connection, ttsURL, errorURL, ttsResponseURL); err != nil {
 				return err
 			}
+		case messageTypeMediaPlayerStateResponse:
+			connection.handleMediaPlayerState(data)
 		default:
 			log.Printf("ignoring message type %d", messageType)
 		}
@@ -1621,10 +1660,13 @@ func readHandshakeResponse(conn net.Conn, writer io.Writer, reader *bufio.Reader
 }
 
 // drainEntityList reads frames until ListEntitiesDoneResponse (ID 19) is received,
-// responding to PingRequest frames along the way. Entity list frames are logged and ignored.
-func drainEntityList(conn net.Conn, writer io.Writer, reader *bufio.Reader) error {
+// responding to PingRequest frames along the way. Entity list frames are logged and
+// ignored, except for the media player: its key is kept in connection, because the
+// volume commands and the volume state messages refer to the player by key. The first
+// media player is the one kept if a device lists several.
+func drainEntityList(conn net.Conn, writer io.Writer, reader *bufio.Reader, connection *connectionState) error {
 	for {
-		messageType, _, err := readFrameWithDeadline(conn, reader)
+		messageType, data, err := readFrameWithDeadline(conn, reader)
 		if err != nil {
 			return fmt.Errorf("reading entity list frame: %w", err)
 		}
@@ -1632,6 +1674,21 @@ func drainEntityList(conn net.Conn, writer io.Writer, reader *bufio.Reader) erro
 			if err := handlePingRequest(writer); err != nil {
 				return err
 			}
+			continue
+		}
+		if messageType == messageTypeListEntitiesMediaPlayerResponse {
+			var player api.ListEntitiesMediaPlayerResponse
+			if err := proto.Unmarshal(data, &player); err != nil {
+				log.Printf("unmarshal ListEntitiesMediaPlayerResponse: %v", err)
+				continue
+			}
+			if connection.mediaPlayerKey != 0 {
+				log.Printf("device listed several media players, keeping %d and ignoring %q",
+					connection.mediaPlayerKey, player.GetObjectId())
+				continue
+			}
+			connection.mediaPlayerKey = player.GetKey()
+			log.Printf("media player: name=%q object_id=%q key=%d", player.GetName(), player.GetObjectId(), connection.mediaPlayerKey)
 			continue
 		}
 		if messageType == messageTypeListEntitiesDoneResponse {
@@ -2581,62 +2638,34 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return err
 	}
 
+	// Volume commands are handled here, before shortcuts, so that no shortcut or webhook
+	// is ever consulted for them.
+	switch command, level := parseVolumeCommand(transcript); command {
+	case volumeCommandNone:
+		if strings.Contains(strings.ToLower(transcript), "volume") {
+			// A command we did not recognise is worth a log line: it shows what the speech
+			// recognizer makes of the numbers and phrasings people actually use, which is
+			// what decides which forms to accept.
+			log.Printf("transcript mentions volume but matches no volume command: %q", transcript)
+		}
+	default:
+		return applyVolumeCommand(writer, connection, command, level, ttsURL, errorURL)
+	}
+
 	// Check shortcuts before the webhook. If a shortcut matches, skip the webhook entirely.
 	if matched, err := tryShortcut(transcript); matched {
 		if err != nil {
 			log.Printf("shortcut error: %v", err)
-			if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
-				{Name: "code", Value: "pipeline-error"},
-				{Name: "message", Value: err.Error()},
-			}); err != nil {
-				return err
-			}
-			if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
-				return err
-			}
-			if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END, []*api.VoiceAssistantEventData{
-				{Name: "url", Value: errorURL},
-			}); err != nil {
-				return err
-			}
-			return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+			return sendPipelineError(writer, err.Error(), errorURL)
 		}
 		// Shortcut succeeded: play the tone and end the run.
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
-			return err
-		}
-		if err := sendIntentEnd(writer, false); err != nil {
-			return err
-		}
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
-			return err
-		}
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END, []*api.VoiceAssistantEventData{
-			{Name: "url", Value: ttsURL},
-		}); err != nil {
-			return err
-		}
-		return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+		return playTone(writer, ttsURL)
 	}
 
 	responseText, err := postWebhook(transcript, connection.deviceName)
 	if err != nil {
 		log.Printf("postWebhook error: %v", err)
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
-			{Name: "code", Value: "pipeline-error"},
-			{Name: "message", Value: err.Error()},
-		}); err != nil {
-			return err
-		}
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
-			return err
-		}
-		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END, []*api.VoiceAssistantEventData{
-			{Name: "url", Value: errorURL},
-		}); err != nil {
-			return err
-		}
-		return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+		return sendPipelineError(writer, err.Error(), errorURL)
 	}
 
 	playbackURL := ttsURL
@@ -2687,6 +2716,170 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 }
 
+// playTone ends a run that needs no spoken answer by playing the confirmation tone:
+// the device hears an intent run and finish without text, then plays ttsURL.
+func playTone(writer io.Writer, ttsURL string) error {
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
+		return err
+	}
+	if err := sendIntentEnd(writer, false); err != nil {
+		return err
+	}
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
+		return err
+	}
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END, []*api.VoiceAssistantEventData{
+		{Name: "url", Value: ttsURL},
+	}); err != nil {
+		return err
+	}
+	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+}
+
+// sendPipelineError ends a run that failed by playing the error sound: it ends the
+// conversation, reports the failure to the device as an error event, which also stops
+// the device whatever state it is in, and sends it to errorURL.
+//
+// The INTENT_END comes first and is not optional: it is what clears a stale
+// continue_conversation flag on the device (see sendIntentEnd), and the error event
+// alone would leave it set.
+func sendPipelineError(writer io.Writer, message string, errorURL string) error {
+	if err := sendIntentEnd(writer, false); err != nil {
+		return err
+	}
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
+		{Name: "code", Value: "pipeline-error"},
+		{Name: "message", Value: message},
+	}); err != nil {
+		return err
+	}
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START, nil); err != nil {
+		return err
+	}
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END, []*api.VoiceAssistantEventData{
+		{Name: "url", Value: errorURL},
+	}); err != nil {
+		return err
+	}
+	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+}
+
+// volumeCommand is a change to the device's volume asked for by voice.
+type volumeCommand int
+
+const (
+	// volumeCommandNone means the transcript is not a volume command.
+	volumeCommandNone volumeCommand = iota
+	volumeCommandUp
+	volumeCommandDown
+	// volumeCommandSet asks for a specific level, which parseVolumeCommand returns with it.
+	volumeCommandSet
+	volumeCommandMute
+	volumeCommandUnmute
+)
+
+// volumeStep is how far "volume up" and "volume down" move the volume, on the device's
+// 0.0 to 1.0 scale.
+const volumeStep = 0.1
+
+var volumeCommandPatterns = []struct {
+	pattern *regexp.Regexp
+	command volumeCommand
+}{
+	{regexp.MustCompile(`^(?:volume up|louder)$`), volumeCommandUp},
+	{regexp.MustCompile(`^(?:volume down|quieter|softer)$`), volumeCommandDown},
+	// A trailing "%" never reaches the pattern, because stripping trailing punctuation
+	// removes it before matching.
+	{regexp.MustCompile(`^(?:set (?:the )?volume to|volume) (\d+)(?: percent)?$`), volumeCommandSet},
+	{regexp.MustCompile(`^mute$`), volumeCommandMute},
+	{regexp.MustCompile(`^unmute$`), volumeCommandUnmute},
+}
+
+// parseVolumeCommand finds the volume command in a transcript, if there is one. The
+// transcript is compared as a whole, in lower case, without surrounding whitespace or
+// trailing punctuation, so "Volume up." is the same command as "volume up". It returns
+// the command and, for a set command, the level asked for on the device's 0.0 to 1.0
+// scale. The level can be above 1.0: a number above 100 is still a command, just one
+// that cannot be carried out.
+func parseVolumeCommand(transcript string) (volumeCommand, float32) {
+	normalised := strings.TrimRightFunc(strings.ToLower(strings.TrimSpace(transcript)), unicode.IsPunct)
+	// Whitespace before stripped punctuation is left behind by it ("50 %" becomes
+	// "50 "), and it would stop the pattern from matching.
+	normalised = strings.TrimRightFunc(normalised, unicode.IsSpace)
+	for _, candidate := range volumeCommandPatterns {
+		matches := candidate.pattern.FindStringSubmatch(normalised)
+		if matches == nil {
+			continue
+		}
+		if candidate.command == volumeCommandSet {
+			// The digits need no checking: ParseFloat reads leading zeroes as the number
+			// they spell out, and a number too large to represent comes back as infinity,
+			// which is a level above 1 like any other.
+			level, _ := strconv.ParseFloat(matches[1], 64)
+			return volumeCommandSet, float32(level / 100)
+		}
+		return candidate.command, 0
+	}
+	return volumeCommandNone, 0
+}
+
+// applyVolumeCommand carries out a volume command on the device's media player and
+// ends the run with the confirmation tone, or with the error sound when the command
+// cannot be carried out. connection is updated to the state the command asks for, so
+// that a second command said before the device has reported the new state builds on the
+// result of the first.
+func applyVolumeCommand(writer io.Writer, connection *connectionState, command volumeCommand, level float32, ttsURL string, errorURL string) error {
+	if connection.mediaPlayerKey == 0 {
+		log.Printf("volume command %d refused: the device has no media player", command)
+		return sendPipelineError(writer, "The device has no media player to set the volume of", errorURL)
+	}
+
+	request := &api.MediaPlayerCommandRequest{Key: connection.mediaPlayerKey}
+	switch command {
+	case volumeCommandUp, volumeCommandDown:
+		if !connection.mediaPlayerVolumeKnown {
+			log.Printf("volume command %d refused: the device has not reported its volume yet", command)
+			return sendPipelineError(writer, "The volume is not known yet", errorURL)
+		}
+		level = connection.mediaPlayerVolume + volumeStep
+		if command == volumeCommandDown {
+			level = connection.mediaPlayerVolume - volumeStep
+		}
+	case volumeCommandSet:
+		if level > 1 {
+			// %g rather than %f: an absurd number of digits parses to infinity.
+			log.Printf("volume command refused: level %g is above 1", level)
+			return sendPipelineError(writer, "The volume cannot be above 100", errorURL)
+		}
+	}
+
+	switch command {
+	case volumeCommandMute:
+		request.HasCommand = true
+		request.Command = api.MediaPlayerCommand_MEDIA_PLAYER_COMMAND_MUTE
+	case volumeCommandUnmute:
+		request.HasCommand = true
+		request.Command = api.MediaPlayerCommand_MEDIA_PLAYER_COMMAND_UNMUTE
+	default:
+		level = min(max(level, 0), 1)
+		request.HasVolume = true
+		request.Volume = level
+	}
+
+	if err := sendMessage(writer, messageTypeMediaPlayerCommandRequest, request); err != nil {
+		return err
+	}
+	log.Printf("volume command %d sent to media player %d", command, connection.mediaPlayerKey)
+
+	if command == volumeCommandMute || command == volumeCommandUnmute {
+		connection.mediaPlayerMuted = command == volumeCommandMute
+	} else {
+		connection.mediaPlayerVolume = level
+		connection.mediaPlayerVolumeKnown = true
+	}
+	return playTone(writer, ttsURL)
+}
+
 // sendIntentEnd sends the INTENT_END event with an explicit continue_conversation value.
 //
 // The value must always be sent, including "0". ESPHome keeps its continue_conversation_
@@ -2694,8 +2887,12 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 // device itself, not by a start request that could reset it. A run that ends without an
 // INTENT_END carrying the value would therefore leave the device asking for the next
 // utterance without the wake word, over and over, even after a reply that is not a
-// question. Error paths need no INTENT_END, because the ERROR event stops the device
-// either way.
+// question.
+//
+// Error paths need it too: the ERROR event does not clear the flag on the device, and
+// the error sound they play goes through the same finished state that starts a follow-up
+// turn, so an error would hand the stale "1" of an earlier question on to a turn nobody
+// asked for.
 func sendIntentEnd(writer io.Writer, continueConversation bool) error {
 	value := "0"
 	if continueConversation {
