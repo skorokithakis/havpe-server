@@ -87,7 +87,7 @@ func TestRunPipelineResponse_setsContinueConversation(t *testing.T) {
 	originalURL, originalPayload, originalProviders := webhookURL, webhookPayload, activeProviders
 	t.Cleanup(func() {
 		webhookURL, webhookPayload, activeProviders = originalURL, originalPayload, originalProviders
-		if stream := takePendingTTSStream("kitchen").stream; stream != nil {
+		if stream := takePendingTTSStream("kitchen"); stream != nil {
 			stream.Close()
 		}
 	})
