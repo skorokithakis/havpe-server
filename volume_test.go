@@ -43,9 +43,8 @@ func TestParseVolumeCommand(t *testing.T) {
 		// Above 100 is a command that cannot be carried out, so it must still parse.
 		{"set volume to 140", volumeCommandSet, 1.4},
 		{"set volume to 99999999999999999999999999999999999999999999", volumeCommandSet, float32(math.Inf(1))},
-		{"mute", volumeCommandMute, 0},
-		{"Mute?", volumeCommandMute, 0},
-		{"unmute", volumeCommandUnmute, 0},
+		{"mute", volumeCommandNone, 0},
+		{"unmute", volumeCommandNone, 0},
 
 		{"what is the volume of a sphere", volumeCommandNone, 0},
 		{"turn the volume up a lot", volumeCommandNone, 0},
@@ -53,7 +52,6 @@ func TestParseVolumeCommand(t *testing.T) {
 		{"set volume to 12.5", volumeCommandNone, 0},
 		{"set volume to -5", volumeCommandNone, 0},
 		{"set volume 50", volumeCommandNone, 0},
-		{"mute the TV", volumeCommandNone, 0},
 		{"", volumeCommandNone, 0},
 	}
 	for _, test := range tests {
@@ -157,16 +155,14 @@ func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 		connection *connectionState
 		transcript string
 		wantVolume float32
-		wantMute   bool
 		wantFailed bool
 	}{
-		{"device without media player", &connectionState{}, "volume up", 0, false, true},
-		{"volume not known yet", &connectionState{mediaPlayerKey: playerKey}, "volume up", 0, false, true},
-		{"level above 100", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "set volume to 140", 0, false, true},
-		{"set level", &connectionState{mediaPlayerKey: playerKey}, "volume 30", 0.3, false, false},
-		{"step up", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "volume up", 0.6, false, false},
-		{"step down at the bottom", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.05}, "quieter", 0, false, false},
-		{"mute", &connectionState{mediaPlayerKey: playerKey}, "mute", 0, true, false},
+		{"device without media player", &connectionState{}, "volume up", 0, true},
+		{"volume not known yet", &connectionState{mediaPlayerKey: playerKey}, "volume up", 0, true},
+		{"level above 100", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "set volume to 140", 0, true},
+		{"set level", &connectionState{mediaPlayerKey: playerKey}, "volume 30", 0.3, false},
+		{"step up", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "volume up", 0.6, false},
+		{"step down at the bottom", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.05}, "quieter", 0, false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -187,15 +183,8 @@ func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 			if command == nil || command.GetKey() != playerKey {
 				t.Fatalf("no media player command for key %d sent, got %v", playerKey, command)
 			}
-			switch test.transcript {
-			case "mute":
-				if !command.GetHasCommand() || command.GetCommand() != api.MediaPlayerCommand_MEDIA_PLAYER_COMMAND_MUTE || command.GetHasVolume() {
-					t.Errorf("mute command: got %v", command)
-				}
-			default:
-				if !command.GetHasVolume() || command.GetVolume() != test.wantVolume || command.GetHasCommand() {
-					t.Errorf("volume command: got %v, want volume %v", command, test.wantVolume)
-				}
+			if !command.GetHasVolume() || command.GetVolume() != test.wantVolume || command.GetHasCommand() {
+				t.Errorf("volume command: got %v, want volume %v", command, test.wantVolume)
 			}
 		})
 	}

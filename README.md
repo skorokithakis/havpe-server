@@ -160,7 +160,6 @@ the step commands), or when the level is above 100.
 | `volume up`, `louder` | Volume up by 10% |
 | `volume down`, `quieter`, `softer` | Volume down by 10% |
 | `volume N`, `set volume to N`, `set the volume to N` | Volume set to N%, where N is 0 to 100; `%` or `percent` may follow the number |
-| `mute`, `unmute` | Mute and unmute |
 
 ## Settings
 

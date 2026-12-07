@@ -343,13 +343,9 @@ type connectionState struct {
 	// volume once.
 	mediaPlayerVolume      float32
 	mediaPlayerVolumeKnown bool
-	// mediaPlayerMuted is whether the media player is muted, from the same sources as
-	// mediaPlayerVolume.
-	mediaPlayerMuted bool
 }
 
-// handleMediaPlayerState stores the volume and mute state the device reported for its
-// media player. State messages for any other entity are ignored. The connection's
+// handleMediaPlayerState stores the volume the device reported for its media player. State messages for any other entity are ignored. The connection's
 // pipeline handlers run on the same goroutine as the read loop that calls this, so the
 // fields need no lock.
 func (connection *connectionState) handleMediaPlayerState(data []byte) {
@@ -363,7 +359,6 @@ func (connection *connectionState) handleMediaPlayerState(data []byte) {
 	}
 	connection.mediaPlayerVolume = state.GetVolume()
 	connection.mediaPlayerVolumeKnown = true
-	connection.mediaPlayerMuted = state.GetMuted()
 }
 
 // activeProviders holds the provider selection, credentials, voice, and region-specific
@@ -2774,8 +2769,6 @@ const (
 	volumeCommandDown
 	// volumeCommandSet asks for a specific level, which parseVolumeCommand returns with it.
 	volumeCommandSet
-	volumeCommandMute
-	volumeCommandUnmute
 )
 
 // volumeStep is how far "volume up" and "volume down" move the volume, on the device's
@@ -2791,8 +2784,6 @@ var volumeCommandPatterns = []struct {
 	// A trailing "%" never reaches the pattern, because stripping trailing punctuation
 	// removes it before matching.
 	{regexp.MustCompile(`^(?:set (?:the )?volume to|volume) (\d+)(?: percent)?$`), volumeCommandSet},
-	{regexp.MustCompile(`^mute$`), volumeCommandMute},
-	{regexp.MustCompile(`^unmute$`), volumeCommandUnmute},
 }
 
 // parseVolumeCommand finds the volume command in a transcript, if there is one. The
@@ -2853,30 +2844,17 @@ func applyVolumeCommand(writer io.Writer, connection *connectionState, command v
 		}
 	}
 
-	switch command {
-	case volumeCommandMute:
-		request.HasCommand = true
-		request.Command = api.MediaPlayerCommand_MEDIA_PLAYER_COMMAND_MUTE
-	case volumeCommandUnmute:
-		request.HasCommand = true
-		request.Command = api.MediaPlayerCommand_MEDIA_PLAYER_COMMAND_UNMUTE
-	default:
-		level = min(max(level, 0), 1)
-		request.HasVolume = true
-		request.Volume = level
-	}
+	level = min(max(level, 0), 1)
+	request.HasVolume = true
+	request.Volume = level
 
 	if err := sendMessage(writer, messageTypeMediaPlayerCommandRequest, request); err != nil {
 		return err
 	}
 	log.Printf("volume command %d sent to media player %d", command, connection.mediaPlayerKey)
 
-	if command == volumeCommandMute || command == volumeCommandUnmute {
-		connection.mediaPlayerMuted = command == volumeCommandMute
-	} else {
-		connection.mediaPlayerVolume = level
-		connection.mediaPlayerVolumeKnown = true
-	}
+	connection.mediaPlayerVolume = level
+	connection.mediaPlayerVolumeKnown = true
 	return playTone(writer, ttsURL)
 }
 
