@@ -30,6 +30,7 @@ go.work
 havpe-server
 *.onnx
 .envrc
+.env
 misc/coding-team
 ARCHITECTURE.md
 data/

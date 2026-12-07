@@ -263,6 +263,17 @@ the hostnames or IPs of your devices, comma separated:
 -e DEVICE_HOST=voice-kitchen.local,192.168.1.20
 ```
 
+### Docker Compose
+
+The repository includes a `docker-compose.yml` that builds the image from the
+checkout and keeps the shortcuts and settings files in a `config` volume. It
+passes the variables above through from the environment, so set them in your
+shell or in a `.env` file next to it, then run:
+
+```bash
+docker compose up -d --build
+```
+
 ### From source
 
 ```bash

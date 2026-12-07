@@ -1,0 +1,24 @@
+services:
+  main:
+    build: .
+    # Host networking is needed for mDNS discovery and so the devices can reach the
+    # HTTP server on port 8085.
+    network_mode: host
+    restart: unless-stopped
+    command: ["-shortcuts", "/config/shortcuts.json", "-settings", "/config/settings.json"]
+    volumes:
+      - config:/config
+    environment:
+      - TZ
+      - STT_PROVIDER
+      - TTS_PROVIDER
+      - SONIOX_API_KEY
+      - SONIOX_REGION
+      - ELEVENLABS_API_KEY
+      - WEBHOOK_URL
+      - WEBHOOK_PAYLOAD
+      - DEVICE_HOST
+      - API_PASSWORD
+
+volumes:
+  config:
