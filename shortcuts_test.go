@@ -182,7 +182,7 @@ func TestShortcutTools_createAndMatchWithoutBackend(t *testing.T) {
 			Tools:   true,
 		},
 	}
-	reply, err := connection.requestReply("create a movie shortcut")
+	reply, _, err := connection.requestReply("create a movie shortcut")
 	if err != nil {
 		t.Fatalf("requestReply: %v", err)
 	}
@@ -191,8 +191,8 @@ func TestShortcutTools_createAndMatchWithoutBackend(t *testing.T) {
 	}
 
 	firstChat := <-chatRequests
-	if len(firstChat.Tools) != len(homeToolDefinitions)+len(shortcutToolDefinitions) {
-		t.Errorf("tools offered: got %d, want %d", len(firstChat.Tools), len(homeToolDefinitions)+len(shortcutToolDefinitions))
+	if len(firstChat.Tools) != len(enabledToolDefinitions()) {
+		t.Errorf("tools offered: got %d, want %d", len(firstChat.Tools), len(enabledToolDefinitions()))
 	}
 	secondChat := <-chatRequests
 	for _, message := range secondChat.Messages {
@@ -345,13 +345,13 @@ func TestEnabledToolDefinitions_shortcutsOnlyWhenSet(t *testing.T) {
 	t.Cleanup(func() { shortcutsFilePath = originalPath })
 
 	shortcutsFilePath = ""
-	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions) {
-		t.Errorf("without -shortcuts: got %d tools, want %d", got, len(homeToolDefinitions))
+	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions)+1 {
+		t.Errorf("without -shortcuts: got %d tools, want %d", got, len(homeToolDefinitions)+1)
 	}
 	shortcutsFilePath = "shortcuts.json"
-	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions)+len(shortcutToolDefinitions) {
+	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions)+1+len(shortcutToolDefinitions) {
 		t.Errorf("with -shortcuts: got %d tools, want %d",
-			got, len(homeToolDefinitions)+len(shortcutToolDefinitions))
+			got, len(homeToolDefinitions)+1+len(shortcutToolDefinitions))
 	}
 }
 

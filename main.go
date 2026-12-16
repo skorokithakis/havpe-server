@@ -261,16 +261,25 @@ type connectionState struct {
 	// backend is the chat backend this device uses, resolved from activeBackends when the
 	// connection is created. It is nil in recording mode and in tests without backends.
 	backend *chatBackend
-	// history is the conversation sent ahead of the next transcript. It is only kept
-	// while a reply ended in a question whose audio was played, so a new conversation
-	// starts clean after any other outcome.
+	// history is the conversation sent ahead of the next transcript, kept until it ages
+	// out or the connection ends.
 	history []chatMessage
+	// historyUpdatedAt is when the last successful turn was appended to history, used
+	// to expire old conversations.
+	historyUpdatedAt time.Time
 }
 
-// clearHistory drops the conversation history. It is called when a run ends without
-// continuing the conversation and when the device disconnects.
+// clearHistory drops the conversation history and its timestamp.
 func (connection *connectionState) clearHistory() {
 	connection.history = nil
+	connection.historyUpdatedAt = time.Time{}
+}
+
+// appendHistory adds a completed turn to the conversation history and records when it
+// was appended.
+func (connection *connectionState) appendHistory(messages []chatMessage) {
+	connection.history = append(connection.history, messages...)
+	connection.historyUpdatedAt = time.Now()
 }
 
 // handleMediaPlayerState stores the volume the device reported for its media player. State messages for any other entity are ignored. The connection's
@@ -1865,7 +1874,6 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		// socket and goroutines, so stop it before clearing the state that references it.
 		closeSTTWorker(pipeline)
 		*pipeline = pipelineState{}
-		connection.clearHistory()
 		return nil
 	}
 
@@ -1875,7 +1883,6 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		// outlive the run.
 		closeSTTWorker(pipeline)
 		*pipeline = pipelineState{}
-		connection.clearHistory()
 		// The device may be stuck in AWAITING_RESPONSE or another non-idle state after
 		// sending start=false. Sending RUN_END ensures its state machine reaches IDLE and
 		// the on_end trigger fires to reset LEDs.
@@ -2239,9 +2246,6 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 			preSpeechTimeout, pipeline.peakSpeechProbability, speechStartThreshold,
 			pipeline.firstAudioTime.Sub(pipeline.startTime))
 		pipeline.active = false
-		// The run ended without going through runPipelineResponse, so clear the
-		// conversation here; otherwise the next unrelated wake word would continue it.
-		connection.clearHistory()
 		// No transcript will ever arrive, so stop the worker now rather than leaving its
 		// socket and goroutines running until the device disconnects.
 		closeSTTWorker(pipeline)
@@ -2372,7 +2376,6 @@ func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState
 				}
 			}
 			pipeline.active = false
-			connection.clearHistory()
 			// The device needs a brief pause before RUN_END, otherwise it stays
 			// in the "processing" state (blinking white). Without this delay the
 			// event arrives before the device has finished processing the last
@@ -2603,6 +2606,23 @@ var homeToolDefinitions = []chatToolDefinition{
 	},
 }
 
+// replyAndListenToolDefinition asks the model to end its turn while asking the user
+// something, so the device can keep listening for the answer without another wake word.
+var replyAndListenToolDefinition = chatToolDefinition{
+	Type: "function",
+	Function: chatToolFunction{
+		Name:        "reply_and_listen",
+		Description: "Call this instead of a plain reply when you ask the user something and want to hear the answer without the wake word. The text is what is spoken to the user.",
+		Parameters: chatToolParameters{
+			Type: "object",
+			Properties: map[string]chatToolProperty{
+				"text": {Type: "string", Description: "The text to speak to the user."},
+			},
+			Required: []string{"text"},
+		},
+	},
+}
+
 func intPointer(value int) *int {
 	return &value
 }
@@ -2670,14 +2690,15 @@ var shortcutToolDefinitions = []chatToolDefinition{
 }
 
 // enabledToolDefinitions returns the tool definitions currently offered to backends
-// with tools enabled. Shortcut tools are included only when -shortcuts is set.
+// with tools enabled. reply_and_listen is always offered; shortcut tools are included
+// only when -shortcuts is set.
 func enabledToolDefinitions() []chatToolDefinition {
-	if shortcutsFilePath == "" {
-		return homeToolDefinitions
-	}
-	definitions := make([]chatToolDefinition, 0, len(homeToolDefinitions)+len(shortcutToolDefinitions))
+	definitions := make([]chatToolDefinition, 0, len(homeToolDefinitions)+1+len(shortcutToolDefinitions))
 	definitions = append(definitions, homeToolDefinitions...)
-	definitions = append(definitions, shortcutToolDefinitions...)
+	definitions = append(definitions, replyAndListenToolDefinition)
+	if shortcutsFilePath != "" {
+		definitions = append(definitions, shortcutToolDefinitions...)
+	}
 	return definitions
 }
 
@@ -2765,15 +2786,39 @@ const maxChatModelCalls = 5
 // chatReplyTimeout bounds all model calls and home tool sends for one spoken reply.
 const chatReplyTimeout = 45 * time.Second
 
+// conversationHistoryTimeout is how long a device's conversation history is kept after
+// the last turn. Five minutes is long enough to cover a pause between wake words while
+// letting a new conversation start clean without an explicit reset.
+const conversationHistoryTimeout = 5 * time.Minute
+
+// replyAndListenText extracts the spoken text from a reply_and_listen tool call.
+func replyAndListenText(toolCall chatToolCall) (string, error) {
+	var arguments struct {
+		Text string `json:"text"`
+	}
+	if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(arguments.Text) == "" {
+		return "", fmt.Errorf("text is required")
+	}
+	return arguments.Text, nil
+}
+
 // requestReply sends the device's conversation history plus transcript to its chat
-// backend and returns the assistant's reply text. When the backend has tools enabled and
-// the assistant calls them, each call is carried out and its result sent back to the
-// model until it produces a final text reply. The whole turn, including tool calls and
-// tool results, is added to the history only once the backend answers successfully.
-func (connection *connectionState) requestReply(transcript string) (string, error) {
+// backend and returns the assistant's reply text, whether it asked to listen for a
+// follow-up, and any error. When the backend has tools enabled and the assistant calls
+// them, each call is carried out and its result sent back to the model until it produces
+// a final text reply or a valid reply_and_listen. The whole turn, including tool calls
+// and tool results, is added to the history only once the backend answers successfully.
+func (connection *connectionState) requestReply(transcript string) (string, bool, error) {
 	backend := connection.backend
 	if backend == nil {
-		return "", fmt.Errorf("no chat backend configured for device %q", connection.deviceName)
+		return "", false, fmt.Errorf("no chat backend configured for device %q", connection.deviceName)
+	}
+
+	if !connection.historyUpdatedAt.IsZero() && time.Since(connection.historyUpdatedAt) > conversationHistoryTimeout {
+		connection.clearHistory()
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), chatReplyTimeout)
@@ -2792,7 +2837,7 @@ func (connection *connectionState) requestReply(transcript string) (string, erro
 			connection.deviceName, backend.Name, backend.Model, callIndex)
 		assistantMessage, err := callChatCompletion(ctx, backend, messages)
 		if err != nil {
-			return "", err
+			return "", false, err
 		}
 		if len(assistantMessage.ToolCalls) == 0 {
 			reply := assistantMessage.Content
@@ -2803,17 +2848,44 @@ func (connection *connectionState) requestReply(transcript string) (string, erro
 			assistantMessage.Role = "assistant"
 			assistantMessage.ToolCalls = nil
 			turnMessages = append(turnMessages, assistantMessage)
-			connection.history = append(connection.history, turnMessages...)
-			return reply, nil
+			connection.appendHistory(turnMessages)
+			return reply, false, nil
 		}
 		if !backend.Tools {
-			return "", fmt.Errorf("chat backend %q returned tool calls while tools are disabled", backend.Name)
+			return "", false, fmt.Errorf("chat backend %q returned tool calls while tools are disabled", backend.Name)
 		}
 
-		// Do not execute tool calls from the last allowed model call: the request has
-		// no room left to report a final reply, so it ends in an error sound and must
-		// not have side effects.
-		if callIndex == maxChatModelCalls {
+		replyCallCount := 0
+		for _, toolCall := range assistantMessage.ToolCalls {
+			if toolCall.Function.Name == "reply_and_listen" {
+				replyCallCount++
+			}
+		}
+		listenText := ""
+		listenFailure := ""
+		switch {
+		case replyCallCount > 1:
+			listenFailure = "more than one reply_and_listen call in one response"
+		case replyCallCount == 1:
+			for _, toolCall := range assistantMessage.ToolCalls {
+				if toolCall.Function.Name != "reply_and_listen" {
+					continue
+				}
+				text, err := replyAndListenText(toolCall)
+				if err != nil {
+					listenFailure = err.Error()
+				} else {
+					listenText = text
+				}
+				break
+			}
+		}
+		listenValid := replyCallCount == 1 && listenFailure == ""
+
+		// Do not execute tool calls from the last allowed model call unless they finish
+		// the request via reply_and_listen: the request has no room for another model
+		// call, so otherwise it ends in an error sound and must not have side effects.
+		if !listenValid && callIndex == maxChatModelCalls {
 			break
 		}
 
@@ -2826,7 +2898,16 @@ func (connection *connectionState) requestReply(transcript string) (string, erro
 		messages = append(messages, assistantMessage)
 		turnMessages = append(turnMessages, assistantMessage)
 		for _, toolCall := range assistantMessage.ToolCalls {
-			toolResult := executeToolCall(ctx, toolCall)
+			var toolResult string
+			if toolCall.Function.Name == "reply_and_listen" {
+				if listenValid {
+					toolResult = "listening"
+				} else {
+					toolResult = "failed: " + listenFailure
+				}
+			} else {
+				toolResult = executeToolCall(ctx, toolCall)
+			}
 			toolMessage := chatMessage{
 				Role:       "tool",
 				ToolCallID: toolCall.ID,
@@ -2835,9 +2916,15 @@ func (connection *connectionState) requestReply(transcript string) (string, erro
 			messages = append(messages, toolMessage)
 			turnMessages = append(turnMessages, toolMessage)
 		}
+		if listenValid {
+			log.Printf("chat response: device=%q backend=%s model=%s reply_and_listen=%q",
+				connection.deviceName, backend.Name, backend.Model, listenText)
+			connection.appendHistory(turnMessages)
+			return listenText, true, nil
+		}
 	}
 
-	return "", fmt.Errorf("chat backend %q exceeded %d model calls without a final reply", backend.Name, maxChatModelCalls)
+	return "", false, fmt.Errorf("chat backend %q exceeded %d model calls without a final reply", backend.Name, maxChatModelCalls)
 }
 
 // callChatCompletion makes one non-streaming chat completion request and returns the
@@ -3379,13 +3466,6 @@ func deleteShortcutTool(index int) string {
 // errorURL with a VOICE_ASSISTANT_ERROR event. On the first write error, it stops sending
 // further events and returns immediately.
 func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
-	keepHistory := false
-	defer func() {
-		if !keepHistory {
-			connection.clearHistory()
-		}
-	}()
-
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_VAD_END, nil); err != nil {
 		return err
 	}
@@ -3469,7 +3549,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return playTone(writer, ttsURL)
 	}
 
-	responseText, err := connection.requestReply(transcript)
+	responseText, listen, err := connection.requestReply(transcript)
 	if err != nil {
 		log.Printf("chat request error: %v", err)
 		return sendPipelineError(writer, err.Error(), errorURL)
@@ -3477,7 +3557,10 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 
 	playbackURL := ttsURL
 	var pendingStream io.ReadCloser
-	continueConversation := isQuestion(responseText)
+	continueConversation := listen
+	if !listen && connection.backend != nil && !connection.backend.Tools && isQuestion(responseText) {
+		continueConversation = true
+	}
 	if responseText != "" {
 		stream, err := openTTSSpeechStream(responseText)
 		if err != nil {
@@ -3499,10 +3582,11 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_INTENT_START, nil); err != nil {
 		return err
 	}
-	// The conversation only continues when the reply is played: a question whose
-	// synthesis failed is followed by the tone, which gives the user nothing to answer.
+	// The conversation only continues when the reply is played: a question or reply
+	// whose synthesis failed is followed by the tone, which gives the user nothing to
+	// answer.
 	if continueConversation && pendingStream != nil {
-		log.Printf("reply is a question, continuing the conversation")
+		log.Printf("reply continues the conversation")
 	} else {
 		continueConversation = false
 	}
@@ -3520,11 +3604,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return err
 	}
 	pendingStream = nil
-	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil); err != nil {
-		return err
-	}
-	keepHistory = continueConversation
-	return nil
+	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
 }
 
 // playTone ends a run that needs no spoken answer by playing the confirmation tone:

@@ -151,14 +151,20 @@ them.
 Each device keeps its own conversation history. A request sends the system
 prompt (if set), the history, and the new user message; the assistant reply is
 appended. Tool calls and results are kept in the history too. History is kept
-only while a question reply continues the conversation, and is cleared whenever
-a run ends without continuing or the device disconnects. Provider-specific
-fields (`extra_content`, where Gemini 3 and 4 put their thought signatures) are preserved when the
-assistant message is sent back.
+for 5 minutes after the last turn, so separate wake words share context for a
+while, and is cleared when the device disconnects. Shortcuts, volume commands,
+errors and failed backend requests do not change the history. Provider-specific
+fields (`extra_content`, where Gemini 3 and 4 put their thought signatures) are
+preserved when the assistant message is sent back.
 
 ### Home tools
 
-When a backend has `"tools": true`, the server offers five function tools:
+When a backend has `"tools": true`, it also gets `reply_and_listen(text)`, which
+asks the user a question, speaks `text`, and keeps listening for the answer
+without another wake word. Use it instead of the question-mark follow-up rule,
+which applies only to backends with `tools` disabled.
+
+The five home function tools are:
 
 | Tool                     | Arguments                                                                                     | brain2 command                    |
 |--------------------------|-----------------------------------------------------------------------------------------------|-----------------------------------|
@@ -429,12 +435,12 @@ When there is a reply, the server streams the synthesized audio to the
 device from `http://<server>:8085/tts/<device-name>.mp3`, one URL per device
 that holds that device's latest reply.
 
-If the reply is a question, the device listens for an answer right after
-playing it, without waiting for the wake word. The server checks whether the
-reply ends with a question mark (`?`, `？` or `;`, the last of which covers
-Greek text), ignoring trailing whitespace, quotes and brackets, and tells the
-device to keep the conversation going. The answer is handled like any other
-utterance and is added to the device's conversation history. Replies that are
-not questions, questions whose audio could not be synthesized, shortcut
-matches, empty replies and errors always end the conversation and clear the
-history.
+For backends with `tools` enabled, the model indicates a follow-up by calling
+`reply_and_listen(text)`; the device then listens for an answer right after
+playing the spoken text, without waiting for the wake word. For backends with
+`tools` disabled, the server instead checks whether the reply ends with a
+question mark (`?`, `？` or `;`, the last of which covers Greek text), ignoring
+trailing whitespace, quotes and brackets. The answer is handled like any other
+utterance and is added to the device's conversation history. Replies that do not
+ask for a follow-up, or whose audio could not be synthesized, end the device's
+follow-up listening; history still lasts for the 5 minute timeout.

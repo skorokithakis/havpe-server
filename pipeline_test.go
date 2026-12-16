@@ -190,15 +190,14 @@ func TestHandleVoiceAssistantRequest_startFalse(t *testing.T) {
 		t.Errorf("the detector and device name should survive the reset, got detector=%v deviceName=%q",
 			connection.detector, connection.deviceName)
 	}
-	if len(connection.history) != 0 {
-		t.Errorf("history should be cleared after a device-side cancel, got %v", connection.history)
+	if len(connection.history) != 1 || connection.history[0].Content != "earlier turn" {
+		t.Errorf("history should survive a device-side cancel, got %v", connection.history)
 	}
 }
 
-// TestHandleVoiceAssistantAudio_preSpeechTimeoutClearsHistory verifies that a follow-up
-// turn that ends because the user said nothing clears the conversation history, even
-// though that path sends RUN_END without going through runPipelineResponse.
-func TestHandleVoiceAssistantAudio_preSpeechTimeoutClearsHistory(t *testing.T) {
+// TestHandleVoiceAssistantAudio_preSpeechTimeoutKeepsHistory verifies that an aborted
+// follow-up turn leaves the conversation history alone.
+func TestHandleVoiceAssistantAudio_preSpeechTimeoutKeepsHistory(t *testing.T) {
 	conn := &nullConn{}
 	pipeline := &pipelineState{
 		active:         true,
@@ -213,8 +212,8 @@ func TestHandleVoiceAssistantAudio_preSpeechTimeoutClearsHistory(t *testing.T) {
 	// A partial frame avoids running the VAD, which is irrelevant to the timeout check.
 	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, makeZeroFrame(500)), pipeline, connection, "", "", "")
 
-	if len(connection.history) != 0 {
-		t.Errorf("history should be cleared after the pre-speech timeout, got %v", connection.history)
+	if len(connection.history) != 1 || connection.history[0].Content != "earlier turn" {
+		t.Errorf("history should survive the pre-speech timeout, got %v", connection.history)
 	}
 }
 

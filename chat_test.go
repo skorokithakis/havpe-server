@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 )
 
 // chatRequest is the part of a chat completion request a test inspects.
@@ -165,7 +166,7 @@ func TestChatBackendSelectionPerDevice(t *testing.T) {
 	}
 
 	kitchen := &connectionState{deviceName: "kitchen", backend: config.backendForDevice("kitchen")}
-	reply, err := kitchen.requestReply("hello from kitchen")
+	reply, _, err := kitchen.requestReply("hello from kitchen")
 	if err != nil {
 		t.Fatalf("kitchen requestReply: %v", err)
 	}
@@ -183,7 +184,7 @@ func TestChatBackendSelectionPerDevice(t *testing.T) {
 	}
 
 	office := &connectionState{deviceName: "office", backend: config.backendForDevice("office")}
-	reply, err = office.requestReply("hello from office")
+	reply, _, err = office.requestReply("hello from office")
 	if err != nil {
 		t.Fatalf("office requestReply: %v", err)
 	}
@@ -196,9 +197,9 @@ func TestChatBackendSelectionPerDevice(t *testing.T) {
 	}
 }
 
-// TestChatHistoryFollowUpAndReset verifies that a follow-up turn after a question reply
-// sends the earlier user and assistant messages, and that a new conversation after a
-// non-question reply sends only the system prompt and the new utterance.
+// TestChatHistoryFollowUpAndReset verifies that conversation history is shared across
+// separate wake words within the timeout, including after non-question replies, and is
+// dropped once the last turn is older than the timeout.
 func TestChatHistoryFollowUpAndReset(t *testing.T) {
 	originalAPIKey, originalVoice, originalEndpoint := sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint
 	t.Cleanup(func() {
@@ -216,7 +217,7 @@ func TestChatHistoryFollowUpAndReset(t *testing.T) {
 	sonioxVoice = "Sebastian"
 	sonioxTTSEndpoint = ttsServer.URL
 
-	replies := []string{"Are you sure?", "It is done.", "Hello."}
+	replies := []string{"Are you sure?", "It is done.", "Hello.", "Fresh."}
 	replyQueue := make(chan string, len(replies))
 	for _, reply := range replies {
 		replyQueue <- reply
@@ -287,13 +288,30 @@ func TestChatHistoryFollowUpAndReset(t *testing.T) {
 		t.Errorf("follow-up request messages: got %v, want %v", second.Messages, wantSecond)
 	}
 
-	third := runTurn("new topic")
+	// Two minutes after the last turn still shares the conversation.
+	connection.historyUpdatedAt = time.Now().Add(-2 * time.Minute)
+	third := runTurn("two minutes later")
 	wantThird := []chatMessage{
 		{Role: "system", Content: "Be brief."},
-		{Role: "user", Content: "new topic"},
+		{Role: "user", Content: "is it ready"},
+		{Role: "assistant", Content: "Are you sure?"},
+		{Role: "user", Content: "yes"},
+		{Role: "assistant", Content: "It is done."},
+		{Role: "user", Content: "two minutes later"},
 	}
 	if !reflect.DeepEqual(third.Messages, wantThird) {
-		t.Errorf("new conversation request messages: got %v, want %v", third.Messages, wantThird)
+		t.Errorf("within-timeout request messages: got %v, want %v", third.Messages, wantThird)
+	}
+
+	// Six minutes after the last turn starts a fresh conversation.
+	connection.historyUpdatedAt = time.Now().Add(-(conversationHistoryTimeout + time.Minute))
+	fourth := runTurn("after a long break")
+	wantFourth := []chatMessage{
+		{Role: "system", Content: "Be brief."},
+		{Role: "user", Content: "after a long break"},
+	}
+	if !reflect.DeepEqual(fourth.Messages, wantFourth) {
+		t.Errorf("expired-history request messages: got %v, want %v", fourth.Messages, wantFourth)
 	}
 }
 
@@ -324,7 +342,7 @@ func TestChatBackendErrors(t *testing.T) {
 					Model:   "test-model",
 				},
 			}
-			if _, err := connection.requestReply("hello"); err == nil {
+			if _, _, err := connection.requestReply("hello"); err == nil {
 				t.Fatal("expected an error")
 			}
 		})

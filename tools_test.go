@@ -171,8 +171,8 @@ func TestRunPipelineResponse_executesHomeToolCall(t *testing.T) {
 	}
 
 	firstChat := <-chatRequests
-	if len(firstChat.Tools) != len(homeToolDefinitions) {
-		t.Errorf("first chat request has %d tools, want %d", len(firstChat.Tools), len(homeToolDefinitions))
+	if len(firstChat.Tools) != len(enabledToolDefinitions()) {
+		t.Errorf("first chat request has %d tools, want %d", len(firstChat.Tools), len(enabledToolDefinitions()))
 	}
 
 	secondChat := <-chatRequests
@@ -272,7 +272,7 @@ func TestExecuteHomeToolCall_failureResult(t *testing.T) {
 
 // TestRunPipelineResponse_toolsDisabledRejectsToolCall verifies that a backend with
 // tools disabled cannot execute home commands: a stray tool call is an error, plays the
-// error sound, and clears the conversation history.
+// error sound, and leaves the conversation history untouched.
 func TestRunPipelineResponse_toolsDisabledRejectsToolCall(t *testing.T) {
 	originalHomeURL := homeCommandURL
 	t.Cleanup(func() { homeCommandURL = originalHomeURL })
@@ -325,8 +325,8 @@ func TestRunPipelineResponse_toolsDisabledRejectsToolCall(t *testing.T) {
 	if homeCommands.Load() != 0 {
 		t.Errorf("home commands sent: got %d, want 0", homeCommands.Load())
 	}
-	if len(connection.history) != 0 {
-		t.Errorf("history should be cleared after the error, got %v", connection.history)
+	if len(connection.history) != 1 || connection.history[0].Content != "earlier turn" {
+		t.Errorf("history should not change after the error, got %v", connection.history)
 	}
 	sawError := false
 	sawErrorSound := false
@@ -394,7 +394,7 @@ func TestRequestReply_toolCallLimit(t *testing.T) {
 			Tools:   true,
 		},
 	}
-	if _, err := connection.requestReply("turn automation on"); err == nil {
+	if _, _, err := connection.requestReply("turn automation on"); err == nil {
 		t.Fatal("expected an error when the model-call limit is reached")
 	}
 	if got := calls.Load(); got != maxChatModelCalls {
