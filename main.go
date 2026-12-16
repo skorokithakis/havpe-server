@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync"
@@ -973,7 +974,8 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 // tryShortcut checks the transcript against the loaded shortcuts under a read lock.
 // The first matching shortcut wins: it POSTs an empty body to the shortcut's URL.
 // Returns (true, nil) on a 200 response, (true, err) on a non-200 or network error,
-// and (false, nil) when no shortcut matches.
+// and (false, nil) when no shortcut matches. Shortcut URLs are secret, so only the
+// regex and, for home shortcuts, the command are logged or returned.
 func tryShortcut(transcript string) (bool, error) {
 	shortcutsMutex.RLock()
 	defer shortcutsMutex.RUnlock()
@@ -982,16 +984,22 @@ func tryShortcut(transcript string) (bool, error) {
 		if !shortcut.Pattern.MatchString(transcript) {
 			continue
 		}
-		log.Printf("shortcut matched %q -> %s", shortcut.Pattern, shortcut.URL)
+		if command, ok := homeShortcutCommand(shortcut.URL); ok {
+			log.Printf("shortcut matched %q -> home command %q", shortcut.Pattern, command)
+		} else {
+			log.Printf("shortcut matched %q -> custom shortcut", shortcut.Pattern)
+		}
 		response, err := shortcutClient.Post(shortcut.URL, "", nil)
 		if err != nil {
-			return true, fmt.Errorf("shortcut POST to %s: %w", shortcut.URL, err)
+			log.Printf("shortcut %q POST failed: request failed (%T)", shortcut.Pattern, err)
+			return true, fmt.Errorf("shortcut %q POST failed: request failed", shortcut.Pattern)
 		}
 		// Drain and close the body immediately; we return right after this block.
 		_, _ = io.Copy(io.Discard, response.Body)
 		response.Body.Close()
 		if response.StatusCode != http.StatusOK {
-			return true, fmt.Errorf("shortcut POST to %s returned status %d", shortcut.URL, response.StatusCode)
+			log.Printf("shortcut %q returned status %d", shortcut.Pattern, response.StatusCode)
+			return true, fmt.Errorf("shortcut %q returned status %d", shortcut.Pattern, response.StatusCode)
 		}
 		return true, nil
 	}
@@ -2599,6 +2607,80 @@ func intPointer(value int) *int {
 	return &value
 }
 
+// shortcutToolDefinitions are the shortcut management tools offered to backends with
+// tools enabled when -shortcuts is set. They only ever expose a shortcut's regex and
+// home command, never its URL.
+var shortcutToolDefinitions = []chatToolDefinition{
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "list_shortcuts",
+			Description: "List every shortcut with its index, regex pattern, and either the home command or custom: true. Use the returned indexes with update_shortcut and delete_shortcut.",
+			Parameters: chatToolParameters{
+				Type:       "object",
+				Properties: map[string]chatToolProperty{},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "create_shortcut",
+			Description: "Create a shortcut that runs a home command when the whole transcript matches. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command must be one of the commands the home tools can produce.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
+					"command": {Type: "string", Description: "A command the home tools can produce, for example kitchen lights off."},
+				},
+				Required: []string{"regex", "command"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "update_shortcut",
+			Description: "Replace an existing home shortcut. Use an index from list_shortcuts. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command must be one of the commands the home tools can produce. Custom shortcuts cannot be updated.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"index":   {Type: "integer", Description: "Shortcut index from list_shortcuts.", Minimum: intPointer(0)},
+					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
+					"command": {Type: "string", Description: "A command the home tools can produce, for example kitchen lights off."},
+				},
+				Required: []string{"index", "regex", "command"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "delete_shortcut",
+			Description: "Delete an existing home shortcut by index from list_shortcuts. Custom shortcuts cannot be deleted.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"index": {Type: "integer", Description: "Shortcut index from list_shortcuts.", Minimum: intPointer(0)},
+				},
+				Required: []string{"index"},
+			},
+		},
+	},
+}
+
+// enabledToolDefinitions returns the tool definitions currently offered to backends
+// with tools enabled. Shortcut tools are included only when -shortcuts is set.
+func enabledToolDefinitions() []chatToolDefinition {
+	if shortcutsFilePath == "" {
+		return homeToolDefinitions
+	}
+	definitions := make([]chatToolDefinition, 0, len(homeToolDefinitions)+len(shortcutToolDefinitions))
+	definitions = append(definitions, homeToolDefinitions...)
+	definitions = append(definitions, shortcutToolDefinitions...)
+	return definitions
+}
+
 // sendSonioxConfig sends the JSON start message that configures a Soniox transcription
 // session. It must be the first message on the connection, before any audio. The stream
 // uses manual finalization, so endpoint detection stays off and the pipeline decides when
@@ -2744,7 +2826,7 @@ func (connection *connectionState) requestReply(transcript string) (string, erro
 		messages = append(messages, assistantMessage)
 		turnMessages = append(turnMessages, assistantMessage)
 		for _, toolCall := range assistantMessage.ToolCalls {
-			toolResult := executeHomeToolCall(ctx, toolCall)
+			toolResult := executeToolCall(ctx, toolCall)
 			toolMessage := chatMessage{
 				Role:       "tool",
 				ToolCallID: toolCall.ID,
@@ -2770,7 +2852,7 @@ func callChatCompletion(ctx context.Context, backend *chatBackend, messages []ch
 		Messages: messages,
 	}
 	if backend.Tools {
-		payload.Tools = homeToolDefinitions
+		payload.Tools = enabledToolDefinitions()
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -2812,6 +2894,16 @@ func callChatCompletion(ctx context.Context, backend *chatBackend, messages []ch
 		return chatMessage{}, fmt.Errorf("chat backend %q returned no choices", backend.Name)
 	}
 	return result.Choices[0].Message, nil
+}
+
+// executeToolCall dispatches a tool call to the shortcut tools or the home tools.
+func executeToolCall(ctx context.Context, toolCall chatToolCall) string {
+	switch toolCall.Function.Name {
+	case "list_shortcuts", "create_shortcut", "update_shortcut", "delete_shortcut":
+		return executeShortcutToolCall(toolCall)
+	default:
+		return executeHomeToolCall(ctx, toolCall)
+	}
 }
 
 // executeHomeToolCall validates one tool call and carries it out, returning the text sent
@@ -2935,30 +3027,80 @@ func validateEnum(field string, value string, allowed []string) error {
 	return fmt.Errorf("invalid %s %q (must be one of %s)", field, value, strings.Join(allowed, ", "))
 }
 
-// sendHomeCommand POSTs one command to HOME_COMMAND_URL as its query parameter. Gweet is
-// one-way, so a 2xx only means the command was sent, not that it has run. The URL is a
-// secret and is never included in errors or logs.
-func sendHomeCommand(ctx context.Context, command string) error {
+// buildHomeCommandURL builds the HOME_COMMAND_URL request URL for a command by setting
+// the command query parameter. The URL is secret, so errors never include its value.
+func buildHomeCommandURL(command string) (string, error) {
+	if homeCommandURL == "" {
+		return "", fmt.Errorf("home command URL is not configured")
+	}
 	parsed, err := url.Parse(homeCommandURL)
 	if err != nil {
-		return fmt.Errorf("invalid home command URL")
+		return "", fmt.Errorf("invalid home command URL")
 	}
 	query := parsed.Query()
 	query.Set("command", command)
 	parsed.RawQuery = query.Encode()
+	return parsed.String(), nil
+}
 
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), nil)
+// homeShortcutCommand reports whether shortcutURL is HOME_COMMAND_URL plus a single
+// command query parameter, comparing the parsed URLs rather than string prefixes. It
+// returns the command when it is.
+func homeShortcutCommand(shortcutURL string) (string, bool) {
+	if homeCommandURL == "" {
+		return "", false
+	}
+	candidate, err := url.Parse(shortcutURL)
+	if err != nil {
+		return "", false
+	}
+	base, err := url.Parse(homeCommandURL)
+	if err != nil {
+		return "", false
+	}
+	candidateWithoutQuery := *candidate
+	candidateWithoutQuery.RawQuery = ""
+	baseWithoutQuery := *base
+	baseWithoutQuery.RawQuery = ""
+	if candidateWithoutQuery.String() != baseWithoutQuery.String() {
+		return "", false
+	}
+	candidateQuery, err := url.ParseQuery(candidate.RawQuery)
+	if err != nil {
+		return "", false
+	}
+	baseQuery, err := url.ParseQuery(base.RawQuery)
+	if err != nil {
+		return "", false
+	}
+	commands, ok := candidateQuery["command"]
+	if !ok || len(commands) != 1 {
+		return "", false
+	}
+	candidateQuery.Del("command")
+	if candidateQuery.Encode() != baseQuery.Encode() {
+		return "", false
+	}
+	return commands[0], true
+}
+
+// sendHomeCommand POSTs one command to HOME_COMMAND_URL as its query parameter. Gweet is
+// one-way, so a 2xx only means the command was sent, not that it has run. The URL is a
+// secret and is never included in errors or logs.
+func sendHomeCommand(ctx context.Context, command string) error {
+	requestURL, err := buildHomeCommandURL(command)
+	if err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL, nil)
 	if err != nil {
 		return fmt.Errorf("invalid home command URL")
 	}
 	response, err := homeCommandClient.Do(request)
 	if err != nil {
-		// http.Client wraps transport errors in a *url.Error whose text includes the
-		// secret URL, so unwrap to the underlying error before reporting it.
-		if urlError, ok := err.(*url.Error); ok {
-			err = urlError.Err
-		}
-		return fmt.Errorf("request failed: %v", err)
+		// Transport error text can include the URL (for example a malformed redirect
+		// Location), so report only a fixed message.
+		return fmt.Errorf("request failed")
 	}
 	defer response.Body.Close()
 
@@ -2966,6 +3108,268 @@ func sendHomeCommand(ctx context.Context, command string) error {
 		return fmt.Errorf("home command returned status %d", response.StatusCode)
 	}
 	return nil
+}
+
+// shortcutToolEntry is the model-facing view of one shortcut. Custom shortcuts have no
+// command field and never include their URL.
+type shortcutToolEntry struct {
+	Index   int     `json:"index"`
+	Regex   string  `json:"regex"`
+	Command *string `json:"command,omitempty"`
+	Custom  bool    `json:"custom,omitempty"`
+}
+
+// shortcutToolEntryFor converts a shortcut to its model-facing entry.
+func shortcutToolEntryFor(index int, s shortcut) shortcutToolEntry {
+	entry := shortcutToolEntry{Index: index, Regex: s.rawPattern}
+	if command, ok := homeShortcutCommand(s.URL); ok {
+		entry.Command = &command
+	} else {
+		entry.Custom = true
+	}
+	return entry
+}
+
+// validateShortcutAnchors verifies that a shortcut regex matches a whole utterance: the
+// top-level syntax node must be a concatenation beginning with a start anchor and ending
+// with an end anchor. String prefix/suffix checks alone would accept patterns such as
+// ^movie|time$ and ^movie\$.
+func validateShortcutAnchors(regex string) error {
+	if !strings.HasPrefix(regex, "^") || !strings.HasSuffix(regex, "$") {
+		return fmt.Errorf("regex must start with ^ and end with $")
+	}
+	parsed, err := syntax.Parse(regex, syntax.Perl)
+	if err != nil {
+		return fmt.Errorf("invalid regex: %w", err)
+	}
+	if parsed.Op != syntax.OpConcat || len(parsed.Sub) < 2 {
+		return fmt.Errorf("regex must match the whole utterance (start with ^ and end with $)")
+	}
+	first := parsed.Sub[0]
+	last := parsed.Sub[len(parsed.Sub)-1]
+	if (first.Op != syntax.OpBeginText && first.Op != syntax.OpBeginLine) ||
+		(last.Op != syntax.OpEndText && last.Op != syntax.OpEndLine) {
+		return fmt.Errorf("regex must match the whole utterance (start with ^ and end with $)")
+	}
+	return nil
+}
+
+// newHomeShortcut validates a regex and home command and builds the stored shortcut.
+func newHomeShortcut(regex string, command string) (shortcut, error) {
+	if err := validateShortcutAnchors(regex); err != nil {
+		return shortcut{}, err
+	}
+	compiled, cleaned, err := compileShortcutPattern(regex)
+	if err != nil {
+		return shortcut{}, fmt.Errorf("invalid regex: %w", err)
+	}
+	if err := validateHomeCommand(command); err != nil {
+		return shortcut{}, err
+	}
+	shortcutURL, err := buildHomeCommandURL(command)
+	if err != nil {
+		return shortcut{}, err
+	}
+	return shortcut{Pattern: compiled, rawPattern: cleaned, URL: shortcutURL}, nil
+}
+
+// parseHomeCommand parses a brain2 home command back into a tool name and arguments so
+// it can be checked by homeToolCommand without duplicating the allowed values.
+func parseHomeCommand(command string) (string, string, error) {
+	encode := func(value any) string {
+		data, _ := json.Marshal(value)
+		return string(data)
+	}
+	for _, state := range onOffStates {
+		if command == "auto "+state {
+			return "set_automation", encode(map[string]string{"state": state}), nil
+		}
+		for _, room := range allLightRooms {
+			if command == room+" lights "+state {
+				return "set_lights", encode(map[string]string{"room": room, "state": state}), nil
+			}
+		}
+		for _, device := range homeDevices {
+			if command == device+" "+state {
+				return "set_device", encode(map[string]string{"device": device, "state": state}), nil
+			}
+		}
+	}
+	if command == "building door open" {
+		return "open_building_door", "{}", nil
+	}
+	for _, room := range lightRooms {
+		prefix := room + " lights brightness "
+		if !strings.HasPrefix(command, prefix) {
+			continue
+		}
+		percentText := strings.TrimPrefix(command, prefix)
+		percent, err := strconv.Atoi(percentText)
+		if err != nil || strconv.Itoa(percent) != percentText {
+			return "", "", fmt.Errorf("command %q is not a home command", command)
+		}
+		return "set_light_brightness", encode(map[string]any{"room": room, "percent": percent}), nil
+	}
+	return "", "", fmt.Errorf("command %q is not a home command", command)
+}
+
+// validateHomeCommand checks that a command is exactly one the home tools can produce.
+func validateHomeCommand(command string) error {
+	toolName, arguments, err := parseHomeCommand(command)
+	if err != nil {
+		return err
+	}
+	canonical, err := homeToolCommand(toolName, arguments)
+	if err != nil {
+		return err
+	}
+	if canonical != command {
+		return fmt.Errorf("command %q is not a home command", command)
+	}
+	return nil
+}
+
+// executeShortcutToolCall validates and carries out one shortcut management tool call.
+// Failures are returned as a failed tool result and never write the shortcuts file.
+func executeShortcutToolCall(toolCall chatToolCall) string {
+	if shortcutsFilePath == "" {
+		return "failed: shortcuts are not enabled"
+	}
+	switch toolCall.Function.Name {
+	case "list_shortcuts":
+		var arguments struct{}
+		if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
+			return "failed: " + err.Error()
+		}
+		return listShortcutsTool()
+	case "create_shortcut":
+		var arguments struct {
+			Regex   string `json:"regex"`
+			Command string `json:"command"`
+		}
+		if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
+			return "failed: " + err.Error()
+		}
+		return createShortcutTool(arguments.Regex, arguments.Command)
+	case "update_shortcut":
+		var arguments struct {
+			Index   *int   `json:"index"`
+			Regex   string `json:"regex"`
+			Command string `json:"command"`
+		}
+		if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
+			return "failed: " + err.Error()
+		}
+		if arguments.Index == nil {
+			return "failed: index is required"
+		}
+		return updateShortcutTool(*arguments.Index, arguments.Regex, arguments.Command)
+	case "delete_shortcut":
+		var arguments struct {
+			Index *int `json:"index"`
+		}
+		if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
+			return "failed: " + err.Error()
+		}
+		if arguments.Index == nil {
+			return "failed: index is required"
+		}
+		return deleteShortcutTool(*arguments.Index)
+	default:
+		return fmt.Sprintf("failed: unknown shortcut tool %q", toolCall.Function.Name)
+	}
+}
+
+func listShortcutsTool() string {
+	shortcutsMutex.Lock()
+	loaded, err := loadShortcuts(shortcutsFilePath)
+	if err != nil {
+		shortcutsMutex.Unlock()
+		return "failed: " + err.Error()
+	}
+	shortcuts = loaded
+	entries := make([]shortcutToolEntry, len(loaded))
+	for index, s := range loaded {
+		entries[index] = shortcutToolEntryFor(index, s)
+	}
+	shortcutsMutex.Unlock()
+
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return "failed: marshal shortcuts: " + err.Error()
+	}
+	return string(data)
+}
+
+func createShortcutTool(regex string, command string) string {
+	newShortcut, err := newHomeShortcut(regex, command)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	shortcutsMutex.Lock()
+	defer shortcutsMutex.Unlock()
+	loaded, err := loadShortcuts(shortcutsFilePath)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	index := len(loaded)
+	loaded = append(loaded, newShortcut)
+	if err := saveShortcuts(shortcutsFilePath, loaded); err != nil {
+		return "failed: " + err.Error()
+	}
+	shortcuts = loaded
+	log.Printf("shortcut created at index %d with regex %q and command %q", index, newShortcut.rawPattern, command)
+	return fmt.Sprintf("created shortcut at index %d", index)
+}
+
+func updateShortcutTool(index int, regex string, command string) string {
+	newShortcut, err := newHomeShortcut(regex, command)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	shortcutsMutex.Lock()
+	defer shortcutsMutex.Unlock()
+	loaded, err := loadShortcuts(shortcutsFilePath)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	if index < 0 || index >= len(loaded) {
+		return fmt.Sprintf("failed: index %d out of range", index)
+	}
+	if _, ok := homeShortcutCommand(loaded[index].URL); !ok {
+		return fmt.Sprintf("failed: shortcut at index %d is a custom shortcut and cannot be updated", index)
+	}
+	loaded[index] = newShortcut
+	if err := saveShortcuts(shortcutsFilePath, loaded); err != nil {
+		return "failed: " + err.Error()
+	}
+	shortcuts = loaded
+	log.Printf("shortcut updated at index %d with regex %q and command %q", index, newShortcut.rawPattern, command)
+	return fmt.Sprintf("updated shortcut at index %d", index)
+}
+
+func deleteShortcutTool(index int) string {
+	shortcutsMutex.Lock()
+	defer shortcutsMutex.Unlock()
+	loaded, err := loadShortcuts(shortcutsFilePath)
+	if err != nil {
+		return "failed: " + err.Error()
+	}
+	if index < 0 || index >= len(loaded) {
+		return fmt.Sprintf("failed: index %d out of range", index)
+	}
+	command, ok := homeShortcutCommand(loaded[index].URL)
+	if !ok {
+		return fmt.Sprintf("failed: shortcut at index %d is a custom shortcut and cannot be deleted", index)
+	}
+	deleted := loaded[index]
+	loaded = append(loaded[:index], loaded[index+1:]...)
+	if err := saveShortcuts(shortcutsFilePath, loaded); err != nil {
+		return "failed: " + err.Error()
+	}
+	shortcuts = loaded
+	log.Printf("shortcut deleted at index %d with regex %q and command %q", index, deleted.rawPattern, command)
+	return fmt.Sprintf("deleted shortcut at index %d", index)
 }
 
 // runPipelineResponse waits for the finalized transcript from the Soniox realtime STT

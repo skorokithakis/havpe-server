@@ -179,6 +179,27 @@ match brain2's gweet `@action` regexes; keep them in sync with the Soniox
 context. The server stops a request after a small fixed limit of model calls in
 one tool loop and plays the error sound instead of looping forever.
 
+### Shortcut tools
+
+When `-shortcuts` is set, backends with `"tools": true` also receive four
+shortcut tools:
+
+- `list_shortcuts()` returns every shortcut as `{index, regex, command}` for
+  home shortcuts, or `{index, regex, custom: true}` for other shortcuts. It
+  never returns a URL.
+- `create_shortcut(regex, command)` appends a home shortcut.
+- `update_shortcut(index, regex, command)` replaces an existing home shortcut.
+- `delete_shortcut(index)` removes an existing home shortcut.
+
+A home shortcut points at `HOME_COMMAND_URL` with a single `command` query
+parameter; the model only sees the regex and that command, never any shortcut
+URL. Regexes must start with `^` and end with `$` and match case-insensitively.
+Transcripts often end with punctuation, so allow it, for example
+`^movie time\W*$`. Commands must be ones the home tools above can produce.
+Indexes come from `list_shortcuts`. Invalid regexes or commands, out-of-range
+indexes, and attempts to update or delete a custom shortcut return a `failed:`
+tool result without writing anything.
+
 
 ## Shortcuts
 
