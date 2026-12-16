@@ -1,0 +1,406 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"havpe-server/api"
+)
+
+// TestHomeToolCommand verifies the exact brain2 gweet command strings for every tool and
+// that invalid arguments are rejected before anything is sent.
+func TestHomeToolCommand(t *testing.T) {
+	tests := []struct {
+		name    string
+		tool    string
+		args    string
+		want    string
+		wantErr bool
+	}{
+		{name: "lights off", tool: "set_lights", args: `{"room":"kitchen","state":"off"}`, want: "kitchen lights off"},
+		{name: "all lights on", tool: "set_lights", args: `{"room":"all","state":"on"}`, want: "all lights on"},
+		{name: "brightness", tool: "set_light_brightness", args: `{"room":"bedroom","percent":50}`, want: "bedroom lights brightness 50"},
+		{name: "zero brightness", tool: "set_light_brightness", args: `{"room":"office","percent":0}`, want: "office lights brightness 0"},
+		{name: "device on", tool: "set_device", args: `{"device":"livingroom lamp","state":"on"}`, want: "livingroom lamp on"},
+		{name: "automation off", tool: "set_automation", args: `{"state":"off"}`, want: "auto off"},
+		{name: "open door", tool: "open_building_door", args: `{}`, want: "building door open"},
+		{name: "open door empty args", tool: "open_building_door", args: "", want: "building door open"},
+		{name: "invalid room", tool: "set_lights", args: `{"room":"garage","state":"on"}`, wantErr: true},
+		{name: "invalid device", tool: "set_device", args: `{"device":"toaster","state":"on"}`, wantErr: true},
+		{name: "invalid state", tool: "set_device", args: `{"device":"vacuum","state":"maybe"}`, wantErr: true},
+		{name: "brightness above 100", tool: "set_light_brightness", args: `{"room":"kitchen","percent":101}`, wantErr: true},
+		{name: "brightness below 0", tool: "set_light_brightness", args: `{"room":"kitchen","percent":-1}`, wantErr: true},
+		{name: "brightness missing", tool: "set_light_brightness", args: `{"room":"kitchen"}`, wantErr: true},
+		{name: "all not allowed for brightness", tool: "set_light_brightness", args: `{"room":"all","percent":50}`, wantErr: true},
+		{name: "unknown tool", tool: "set_temperature", args: `{}`, wantErr: true},
+		{name: "malformed arguments", tool: "set_lights", args: `{`, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := homeToolCommand(test.tool, test.args)
+			if test.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got command %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("homeToolCommand: %v", err)
+			}
+			if got != test.want {
+				t.Errorf("command: got %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
+// TestRunPipelineResponse_executesHomeToolCall covers the whole tool loop: the backend
+// asks for set_lights, the command reaches HOME_COMMAND_URL, the result goes back to the
+// model saying it was only sent, and the final text reply is spoken.
+func TestRunPipelineResponse_executesHomeToolCall(t *testing.T) {
+	originalAPIKey, originalVoice, originalEndpoint, originalHomeURL :=
+		sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint, homeCommandURL
+	t.Cleanup(func() {
+		sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint, homeCommandURL =
+			originalAPIKey, originalVoice, originalEndpoint, originalHomeURL
+		if stream := takePendingTTSStream("kitchen"); stream != nil {
+			stream.Close()
+		}
+	})
+
+	type homeCommandRequest struct {
+		method  string
+		command string
+		bodyLen int
+	}
+	homeRequests := make(chan homeCommandRequest, 1)
+	homeServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		body, _ := io.ReadAll(request.Body)
+		homeRequests <- homeCommandRequest{
+			method:  request.Method,
+			command: request.URL.Query().Get("command"),
+			bodyLen: len(body),
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer homeServer.Close()
+	homeCommandURL = homeServer.URL
+
+	ttsServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Write([]byte("mp3"))
+	}))
+	defer ttsServer.Close()
+	sonioxAPIKey = "key"
+	sonioxVoice = "Sebastian"
+	sonioxTTSEndpoint = ttsServer.URL
+
+	type chatRequest struct {
+		Model    string               `json:"model"`
+		Messages []chatMessage        `json:"messages"`
+		Tools    []chatToolDefinition `json:"tools"`
+	}
+	chatRequests := make(chan chatRequest, 2)
+	var calls atomic.Int32
+	chatServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		var body chatRequest
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			http.Error(writer, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		chatRequests <- body
+		writer.Header().Set("Content-Type", "application/json")
+		if calls.Add(1) == 1 {
+			json.NewEncoder(writer).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message": map[string]any{
+						"role": "assistant",
+						"extra_content": map[string]any{
+							"google": map[string]any{"thought_signature": "message-sig"},
+						},
+						"tool_calls": []any{map[string]any{
+							"id":   "call_1",
+							"type": "function",
+							"extra_content": map[string]any{
+								"google": map[string]any{"thought_signature": "tool-sig"},
+							},
+							"function": map[string]any{
+								"name":      "set_lights",
+								"arguments": `{"room":"kitchen","state":"off"}`,
+							},
+						}},
+					},
+				}},
+			})
+			return
+		}
+		json.NewEncoder(writer).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{"role": "assistant", "content": "Lights off."},
+			}},
+		})
+	}))
+	defer chatServer.Close()
+
+	connection := &connectionState{
+		deviceName: "kitchen",
+		backend: &chatBackend{
+			Name:    "test",
+			BaseURL: chatServer.URL,
+			APIKey:  "key",
+			Model:   "test-model",
+			Tools:   true,
+		},
+	}
+	pipeline := &pipelineState{transcriptChannel: make(chan string, 1)}
+	pipeline.transcriptChannel <- "turn off the kitchen lights"
+	written := &bytes.Buffer{}
+	if err := runPipelineResponse(written, pipeline, connection, "http://tone", "http://error", "http://reply"); err != nil {
+		t.Fatalf("runPipelineResponse: %v", err)
+	}
+
+	gotHome := <-homeRequests
+	if gotHome.method != http.MethodPost || gotHome.command != "kitchen lights off" || gotHome.bodyLen != 0 {
+		t.Errorf("home command request: got %+v", gotHome)
+	}
+
+	firstChat := <-chatRequests
+	if len(firstChat.Tools) != len(homeToolDefinitions) {
+		t.Errorf("first chat request has %d tools, want %d", len(firstChat.Tools), len(homeToolDefinitions))
+	}
+
+	secondChat := <-chatRequests
+	lastMessage := secondChat.Messages[len(secondChat.Messages)-1]
+	if lastMessage.Role != "tool" || lastMessage.ToolCallID != "call_1" {
+		t.Fatalf("second chat request last message: got %+v", lastMessage)
+	}
+	if !strings.Contains(lastMessage.Content, "command sent") || !strings.Contains(lastMessage.Content, "not that it is done") {
+		t.Errorf("tool result should say the command was only sent: got %q", lastMessage.Content)
+	}
+	var assistantMessage *chatMessage
+	for index := range secondChat.Messages {
+		if len(secondChat.Messages[index].ToolCalls) > 0 {
+			assistantMessage = &secondChat.Messages[index]
+			break
+		}
+	}
+	if assistantMessage == nil {
+		t.Fatal("second chat request did not echo the assistant tool-call message")
+	}
+	var messageExtra, toolExtra struct {
+		Google struct {
+			ThoughtSignature string `json:"thought_signature"`
+		} `json:"google"`
+	}
+	if err := json.Unmarshal(assistantMessage.ExtraContent, &messageExtra); err != nil || messageExtra.Google.ThoughtSignature != "message-sig" {
+		t.Errorf("assistant message extra_content was not preserved: got %s (%v)", assistantMessage.ExtraContent, err)
+	}
+	if err := json.Unmarshal(assistantMessage.ToolCalls[0].ExtraContent, &toolExtra); err != nil || toolExtra.Google.ThoughtSignature != "tool-sig" {
+		t.Errorf("tool call extra_content was not preserved: got %s (%v)", assistantMessage.ToolCalls[0].ExtraContent, err)
+	}
+
+	spokenText := ""
+	for _, event := range sentEvents(t, written) {
+		if event.GetEventType() != api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_START {
+			continue
+		}
+		for _, data := range event.GetData() {
+			if data.GetName() == "text" {
+				spokenText = data.GetValue()
+			}
+		}
+	}
+	if spokenText != "Lights off." {
+		t.Errorf("spoken reply: got %q, want %q", spokenText, "Lights off.")
+	}
+}
+
+// TestExecuteHomeToolCall_failureResult verifies that invalid arguments and a non-2xx
+// Gweet response both become a failed tool result rather than a Go error.
+func TestExecuteHomeToolCall_failureResult(t *testing.T) {
+	originalHomeURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalHomeURL })
+
+	homeServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer homeServer.Close()
+	homeCommandURL = homeServer.URL
+
+	invalidCall := chatToolCall{ID: "call_1", Type: "function"}
+	invalidCall.Function.Name = "set_lights"
+	invalidCall.Function.Arguments = `{"room":"garage","state":"on"}`
+	if result := executeHomeToolCall(context.Background(), invalidCall); !strings.HasPrefix(result, "failed:") {
+		t.Errorf("invalid argument result: got %q, want failed prefix", result)
+	}
+
+	failingCall := chatToolCall{ID: "call_2", Type: "function"}
+	failingCall.Function.Name = "set_lights"
+	failingCall.Function.Arguments = `{"room":"kitchen","state":"off"}`
+	if result := executeHomeToolCall(context.Background(), failingCall); !strings.HasPrefix(result, "failed:") || !strings.Contains(result, "500") {
+		t.Errorf("HTTP failure result: got %q, want failed prefix with status", result)
+	}
+
+	var redirectTargetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		redirectTargetHits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+	redirectServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Redirect(writer, request, redirectTarget.URL, http.StatusFound)
+	}))
+	defer redirectServer.Close()
+	homeCommandURL = redirectServer.URL
+	result := executeHomeToolCall(context.Background(), failingCall)
+	if !strings.HasPrefix(result, "failed:") || !strings.Contains(result, "302") {
+		t.Errorf("redirect result: got %q, want failed result with 302", result)
+	}
+	if strings.Contains(result, redirectServer.URL) {
+		t.Errorf("redirect result leaked the home command URL: %q", result)
+	}
+	if redirectTargetHits.Load() != 0 {
+		t.Error("home command client followed a redirect")
+	}
+}
+
+// TestRunPipelineResponse_toolsDisabledRejectsToolCall verifies that a backend with
+// tools disabled cannot execute home commands: a stray tool call is an error, plays the
+// error sound, and clears the conversation history.
+func TestRunPipelineResponse_toolsDisabledRejectsToolCall(t *testing.T) {
+	originalHomeURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalHomeURL })
+
+	var homeCommands atomic.Int32
+	homeServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		homeCommands.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer homeServer.Close()
+	homeCommandURL = homeServer.URL
+
+	chatServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "set_lights",
+							"arguments": `{"room":"kitchen","state":"off"}`,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer chatServer.Close()
+
+	connection := &connectionState{
+		deviceName: "kitchen",
+		backend: &chatBackend{
+			Name:    "test",
+			BaseURL: chatServer.URL,
+			APIKey:  "key",
+			Model:   "test-model",
+			Tools:   false,
+		},
+		history: []chatMessage{{Role: "user", Content: "earlier turn"}},
+	}
+	pipeline := &pipelineState{transcriptChannel: make(chan string, 1)}
+	pipeline.transcriptChannel <- "turn off the kitchen lights"
+	written := &bytes.Buffer{}
+	if err := runPipelineResponse(written, pipeline, connection, "http://tone", "http://error", "http://reply"); err != nil {
+		t.Fatalf("runPipelineResponse: %v", err)
+	}
+	if homeCommands.Load() != 0 {
+		t.Errorf("home commands sent: got %d, want 0", homeCommands.Load())
+	}
+	if len(connection.history) != 0 {
+		t.Errorf("history should be cleared after the error, got %v", connection.history)
+	}
+	sawError := false
+	sawErrorSound := false
+	for _, event := range sentEvents(t, written) {
+		switch event.GetEventType() {
+		case api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR:
+			sawError = true
+		case api.VoiceAssistantEvent_VOICE_ASSISTANT_TTS_END:
+			for _, data := range event.GetData() {
+				if data.GetName() == "url" && data.GetValue() == "http://error" {
+					sawErrorSound = true
+				}
+			}
+		}
+	}
+	if !sawError || !sawErrorSound {
+		t.Errorf("expected an error event and error sound, got error=%t errorSound=%t", sawError, sawErrorSound)
+	}
+}
+
+// TestRequestReply_toolCallLimit verifies that a backend which keeps returning tool calls
+// stops at the fixed model-call limit, reports an error, and does not execute the tool
+// calls from the final allowed response.
+func TestRequestReply_toolCallLimit(t *testing.T) {
+	originalHomeURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalHomeURL })
+
+	var homeCommands atomic.Int32
+	homeServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		homeCommands.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer homeServer.Close()
+	homeCommandURL = homeServer.URL
+
+	var calls atomic.Int32
+	chatServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		writer.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(writer).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message": map[string]any{
+					"role": "assistant",
+					"tool_calls": []any{map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "set_automation",
+							"arguments": `{"state":"on"}`,
+						},
+					}},
+				},
+			}},
+		})
+	}))
+	defer chatServer.Close()
+
+	connection := &connectionState{
+		deviceName: "kitchen",
+		backend: &chatBackend{
+			Name:    "test",
+			BaseURL: chatServer.URL,
+			APIKey:  "key",
+			Model:   "test-model",
+			Tools:   true,
+		},
+	}
+	if _, err := connection.requestReply("turn automation on"); err == nil {
+		t.Fatal("expected an error when the model-call limit is reached")
+	}
+	if got := calls.Load(); got != maxChatModelCalls {
+		t.Errorf("model calls: got %d, want %d", got, maxChatModelCalls)
+	}
+	if got := homeCommands.Load(); got != maxChatModelCalls-1 {
+		t.Errorf("home commands sent: got %d, want %d", got, maxChatModelCalls-1)
+	}
+}

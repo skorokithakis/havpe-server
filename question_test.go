@@ -3,11 +3,11 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"testing"
 
 	"havpe-server/api"
@@ -84,37 +84,37 @@ func sentEvents(t *testing.T, written *bytes.Buffer) []*api.VoiceAssistantEventR
 // a question that was synthesized keeps it going, while a statement, or a question whose
 // synthesis failed so that the tone plays instead, ends it.
 func TestRunPipelineResponse_setsContinueConversation(t *testing.T) {
-	originalURL, originalPayload, originalProviders := webhookURL, webhookPayload, activeProviders
+	originalAPIKey, originalVoice, originalEndpoint := sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint
 	t.Cleanup(func() {
-		webhookURL, webhookPayload, activeProviders = originalURL, originalPayload, originalProviders
+		sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint = originalAPIKey, originalVoice, originalEndpoint
 		if stream := takePendingTTSStream("kitchen"); stream != nil {
 			stream.Close()
 		}
 	})
 
-	// reply and ttsStatus are read by the stub servers between requests, after the test
-	// has set them for the case under run.
+	// reply and ttsStatus are read by the stubs between calls, after the test has set
+	// them for the case under run.
 	var reply string
 	var ttsStatus int
-	webhookServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
-		writer.Write([]byte(`{"response":` + strconv.Quote(reply) + `}`))
+	chatServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		body, err := json.Marshal(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]any{"content": reply}}},
+		})
+		if err != nil {
+			http.Error(writer, "marshal reply", http.StatusInternalServerError)
+			return
+		}
+		writer.Write(body)
 	}))
-	defer webhookServer.Close()
-	webhookURL = webhookServer.URL
-	webhookPayload = `{"message":"$transcript"}`
+	defer chatServer.Close()
 
 	ttsServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
 		writer.WriteHeader(ttsStatus)
 	}))
 	defer ttsServer.Close()
-	// Soniox is selected because it is the provider whose endpoint the tests can point
-	// at a stub.
-	activeProviders = providerConfig{
-		ttsProvider:       providerSoniox,
-		sonioxAPIKey:      "key",
-		sonioxVoice:       "Sebastian",
-		sonioxTTSEndpoint: ttsServer.URL,
-	}
+	sonioxAPIKey = "key"
+	sonioxVoice = "Sebastian"
+	sonioxTTSEndpoint = ttsServer.URL
 
 	tests := []struct {
 		name      string
@@ -133,8 +133,17 @@ func TestRunPipelineResponse_setsContinueConversation(t *testing.T) {
 			pipeline := &pipelineState{transcriptChannel: make(chan string, 1)}
 			pipeline.transcriptChannel <- "what time is it"
 			written := &bytes.Buffer{}
+			connection := &connectionState{
+				deviceName: "kitchen",
+				backend: &chatBackend{
+					Name:    "test",
+					BaseURL: chatServer.URL,
+					APIKey:  "key",
+					Model:   "test-model",
+				},
+			}
 
-			if err := runPipelineResponse(written, pipeline, &connectionState{deviceName: "kitchen"}, "http://tone", "http://error", "http://reply"); err != nil {
+			if err := runPipelineResponse(written, pipeline, connection, "http://tone", "http://error", "http://reply"); err != nil {
 				t.Fatalf("runPipelineResponse: %v", err)
 			}
 

@@ -235,7 +235,7 @@ type capturedTTSRequest struct {
 // a bearer token, the tts-rt-v2 model, the configured voice and language, mp3 output, and
 // the current speed setting.
 func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
-	originalProviders := activeProviders
+	originalAPIKey, originalVoice, originalEndpoint := sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint
 	settingsMutex.Lock()
 	originalLanguage := currentSettings.SttLanguage
 	originalSpeed := currentSettings.TtsSpeed
@@ -243,7 +243,7 @@ func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
 	currentSettings.TtsSpeed = 1.2
 	settingsMutex.Unlock()
 	t.Cleanup(func() {
-		activeProviders = originalProviders
+		sonioxAPIKey, sonioxVoice, sonioxTTSEndpoint = originalAPIKey, originalVoice, originalEndpoint
 		settingsMutex.Lock()
 		currentSettings.SttLanguage = originalLanguage
 		currentSettings.TtsSpeed = originalSpeed
@@ -268,12 +268,9 @@ func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
 	}))
 	defer server.Close()
 
-	activeProviders = providerConfig{
-		ttsProvider:       providerSoniox,
-		sonioxAPIKey:      "soniox-key",
-		sonioxVoice:       "Sebastian",
-		sonioxTTSEndpoint: server.URL,
-	}
+	sonioxAPIKey = "soniox-key"
+	sonioxVoice = "Sebastian"
+	sonioxTTSEndpoint = server.URL
 
 	stream, err := openTTSSpeechStream("Hello there")
 	if err != nil {
@@ -317,86 +314,5 @@ func TestOpenTTSSpeechStream_sonioxRequest(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for the TTS request")
-	}
-}
-
-// TestPostWebhook_substitutesPlaceholders verifies that $device and $transcript reach
-// the webhook as JSON-escaped values whatever characters they contain, that a payload
-// without $device still works, and that the literal text "$device" spoken by the user is
-// not mistaken for the placeholder.
-func TestPostWebhook_substitutesPlaceholders(t *testing.T) {
-	originalURL := webhookURL
-	originalPayload := webhookPayload
-	t.Cleanup(func() {
-		webhookURL = originalURL
-		webhookPayload = originalPayload
-	})
-
-	requestBodies := make(chan []byte, 1)
-	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		body, err := io.ReadAll(request.Body)
-		if err != nil {
-			http.Error(writer, "read body", http.StatusInternalServerError)
-			return
-		}
-		requestBodies <- body
-		writer.Write([]byte(`{"response":"done"}`))
-	}))
-	defer server.Close()
-	webhookURL = server.URL
-
-	deviceName := `kitchen "speaker" \`
-	transcript := `turn on $device <light>`
-	tests := []struct {
-		name    string
-		payload string
-		want    map[string]string
-	}{
-		{
-			name:    "both placeholders",
-			payload: `{"device":"$device","text":"$transcript"}`,
-			want: map[string]string{
-				"device": deviceName,
-				"text":   transcript,
-			},
-		},
-		{
-			name:    "no device placeholder",
-			payload: `{"text":"$transcript","source":"havpe"}`,
-			want: map[string]string{
-				"text":   transcript,
-				"source": "havpe",
-			},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			webhookPayload = test.payload
-			response, err := postWebhook(transcript, deviceName)
-			if err != nil {
-				t.Fatalf("postWebhook: %v", err)
-			}
-			if response != "done" {
-				t.Errorf("response: got %q, want %q", response, "done")
-			}
-
-			select {
-			case body := <-requestBodies:
-				var got map[string]string
-				if err := json.Unmarshal(body, &got); err != nil {
-					t.Fatalf("webhook body is not valid JSON (%q): %v", body, err)
-				}
-				if len(got) != len(test.want) {
-					t.Errorf("webhook body has %d fields, want %d: %s", len(got), len(test.want), body)
-				}
-				for key, want := range test.want {
-					if got[key] != want {
-						t.Errorf("webhook body field %q: got %q, want %q", key, got[key], want)
-					}
-				}
-			default:
-				t.Fatal("the webhook received no request body")
-			}
-		})
 	}
 }

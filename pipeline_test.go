@@ -167,7 +167,11 @@ func TestHandleVoiceAssistantRequest_startFalse(t *testing.T) {
 		vadStartSent: true,
 		audioBuffer:  []byte{0x01},
 	}
-	connection := &connectionState{detector: detector, deviceName: "kitchen"}
+	connection := &connectionState{
+		detector:   detector,
+		deviceName: "kitchen",
+		history:    []chatMessage{{Role: "user", Content: "earlier turn"}},
+	}
 
 	requestData, err := proto.Marshal(&api.VoiceAssistantRequest{Start: false})
 	if err != nil {
@@ -185,6 +189,32 @@ func TestHandleVoiceAssistantRequest_startFalse(t *testing.T) {
 	if connection.detector != detector || connection.deviceName != "kitchen" {
 		t.Errorf("the detector and device name should survive the reset, got detector=%v deviceName=%q",
 			connection.detector, connection.deviceName)
+	}
+	if len(connection.history) != 0 {
+		t.Errorf("history should be cleared after a device-side cancel, got %v", connection.history)
+	}
+}
+
+// TestHandleVoiceAssistantAudio_preSpeechTimeoutClearsHistory verifies that a follow-up
+// turn that ends because the user said nothing clears the conversation history, even
+// though that path sends RUN_END without going through runPipelineResponse.
+func TestHandleVoiceAssistantAudio_preSpeechTimeoutClearsHistory(t *testing.T) {
+	conn := &nullConn{}
+	pipeline := &pipelineState{
+		active:         true,
+		startTime:      time.Now(),
+		vadStartSent:   true,
+		firstAudioTime: time.Now().Add(-(preSpeechTimeout + time.Millisecond)),
+	}
+	connection := &connectionState{
+		history: []chatMessage{{Role: "user", Content: "earlier turn"}},
+	}
+
+	// A partial frame avoids running the VAD, which is irrelevant to the timeout check.
+	handleVoiceAssistantAudio(conn, marshalAudioChunk(t, makeZeroFrame(500)), pipeline, connection, "", "", "")
+
+	if len(connection.history) != 0 {
+		t.Errorf("history should be cleared after the pre-speech timeout, got %v", connection.history)
 	}
 }
 

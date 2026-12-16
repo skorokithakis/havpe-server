@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -111,12 +110,12 @@ const speechStartFramesRequired = 3
 // follow detected speech before end-of-speech is declared. 1280ms / 32ms = 40 frames.
 const silenceFramesRequired = 40
 
-// sttTranscriptTimeout is how long runPipelineResponse waits for the committed_transcript
-// message from the ElevenLabs WebSocket before giving up and treating it as an error.
+// sttTranscriptTimeout is how long runPipelineResponse waits for the finalized transcript
+// from the Soniox WebSocket before giving up and treating it as an error.
 const sttTranscriptTimeout = 10 * time.Second
 
-// sttHandshakeTimeout bounds the ElevenLabs WebSocket handshake so a stalled server
-// cannot leave the worker dialing for the whole capture window.
+// sttHandshakeTimeout bounds the Soniox WebSocket handshake so a stalled server cannot
+// leave the worker dialing for the whole capture window.
 const sttHandshakeTimeout = 5 * time.Second
 
 // sttAudioQueueSize is the number of audio chunks the STT worker can buffer while it
@@ -140,76 +139,6 @@ var settingsMutex sync.RWMutex
 // settingsFilePath is the path to the settings JSON file, set from the -settings flag.
 var settingsFilePath string
 
-// Provider names accepted by STT_PROVIDER and TTS_PROVIDER.
-const (
-	providerElevenLabs = "elevenlabs"
-	providerSoniox     = "soniox"
-)
-
-// providerConfig is the provider selection, credentials, and resolved endpoints from the
-// environment at startup. The zero value selects the ElevenLabs defaults, which is what
-// tests that never call main() rely on; main() replaces it with resolveProviderConfig.
-type providerConfig struct {
-	sttProvider       string
-	ttsProvider       string
-	elevenLabsAPIKey  string
-	sonioxAPIKey      string
-	sonioxVoice       string
-	sonioxSTTEndpoint string
-	sonioxTTSEndpoint string
-}
-
-// resolveProviderConfig applies the defaults for the provider selection and validates the
-// result. Both providers default to ElevenLabs so an existing environment keeps working.
-// A key is only required for a provider that is actually selected, but the region is
-// always validated because a typo there should not lurk until the first Soniox request.
-// It is a separate function so tests can exercise startup validation without log.Fatalf.
-func resolveProviderConfig(sttProviderValue string, ttsProviderValue string, elevenLabsAPIKeyValue string, sonioxAPIKeyValue string, sonioxRegionValue string, sonioxVoiceValue string) (providerConfig, error) {
-	if sttProviderValue == "" {
-		sttProviderValue = providerElevenLabs
-	}
-	if ttsProviderValue == "" {
-		ttsProviderValue = providerElevenLabs
-	}
-	if sonioxRegionValue == "" {
-		sonioxRegionValue = "us"
-	}
-	if sonioxVoiceValue == "" {
-		sonioxVoiceValue = "Sebastian"
-	}
-
-	if sttProviderValue != providerElevenLabs && sttProviderValue != providerSoniox {
-		return providerConfig{}, fmt.Errorf("STT_PROVIDER must be %q or %q (got %q)", providerElevenLabs, providerSoniox, sttProviderValue)
-	}
-	if ttsProviderValue != providerElevenLabs && ttsProviderValue != providerSoniox {
-		return providerConfig{}, fmt.Errorf("TTS_PROVIDER must be %q or %q (got %q)", providerElevenLabs, providerSoniox, ttsProviderValue)
-	}
-
-	usesSoniox := sttProviderValue == providerSoniox || ttsProviderValue == providerSoniox
-	usesElevenLabs := sttProviderValue == providerElevenLabs || ttsProviderValue == providerElevenLabs
-	if usesSoniox && sonioxAPIKeyValue == "" {
-		return providerConfig{}, fmt.Errorf("SONIOX_API_KEY environment variable is required when STT_PROVIDER or TTS_PROVIDER is %q", providerSoniox)
-	}
-	if usesElevenLabs && elevenLabsAPIKeyValue == "" {
-		return providerConfig{}, fmt.Errorf("ELEVENLABS_API_KEY environment variable is required when STT_PROVIDER or TTS_PROVIDER is %q", providerElevenLabs)
-	}
-
-	sttHost, ttsHost, err := sonioxHosts(sonioxRegionValue)
-	if err != nil {
-		return providerConfig{}, err
-	}
-
-	return providerConfig{
-		sttProvider:       sttProviderValue,
-		ttsProvider:       ttsProviderValue,
-		elevenLabsAPIKey:  elevenLabsAPIKeyValue,
-		sonioxAPIKey:      sonioxAPIKeyValue,
-		sonioxVoice:       sonioxVoiceValue,
-		sonioxSTTEndpoint: "wss://" + sttHost + "/transcribe-websocket",
-		sonioxTTSEndpoint: "https://" + ttsHost + "/tts",
-	}, nil
-}
-
 // sonioxHosts maps a Soniox region to its STT and TTS hostnames. The us cluster has no
 // region prefix in its hostnames; every other cluster does.
 func sonioxHosts(region string) (string, string, error) {
@@ -221,21 +150,6 @@ func sonioxHosts(region string) (string, string, error) {
 	default:
 		return "", "", fmt.Errorf("SONIOX_REGION must be one of us, eu, jp, in (got %q)", region)
 	}
-}
-
-// buildSTTWebSocketURL constructs the realtime STT WebSocket URL for the selected
-// provider. The ElevenLabs URL carries the language, audio format, and commit strategy as
-// query params; commit_strategy=manual means we control when transcription is finalized
-// by sending a chunk with commit=true. The Soniox URL is fixed per region and is
-// configured by a JSON message after the connection opens.
-func buildSTTWebSocketURL() string {
-	settingsMutex.RLock()
-	language := currentSettings.SttLanguage
-	settingsMutex.RUnlock()
-	if activeProviders.sttProvider == providerSoniox {
-		return activeProviders.sonioxSTTEndpoint
-	}
-	return "wss://api.elevenlabs.io/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&language_code=" + url.QueryEscape(language) + "&audio_format=pcm_16000&commit_strategy=manual"
 }
 
 // saveSettings writes the given settings to the file at path. The caller is responsible
@@ -324,8 +238,8 @@ type connectionState struct {
 	// reset at the start of each run; the instance itself is owned by handleConnection.
 	detector *speech.Detector
 	// deviceName is the ESPHome name of the device this connection serves. It tells
-	// the device's pending TTS reply apart from other devices' and fills the webhook's
-	// $device placeholder.
+	// the device's pending TTS reply apart from other devices' and identifies the device
+	// to the chat backend.
 	deviceName string
 	// publishedTTSStream is the reply stream this connection most recently published
 	// for its device with setPendingTTSStream. It is kept so the stream can be closed
@@ -343,6 +257,19 @@ type connectionState struct {
 	// volume once.
 	mediaPlayerVolume      float32
 	mediaPlayerVolumeKnown bool
+	// backend is the chat backend this device uses, resolved from activeBackends when the
+	// connection is created. It is nil in recording mode and in tests without backends.
+	backend *chatBackend
+	// history is the conversation sent ahead of the next transcript. It is only kept
+	// while a reply ended in a question whose audio was played, so a new conversation
+	// starts clean after any other outcome.
+	history []chatMessage
+}
+
+// clearHistory drops the conversation history. It is called when a run ends without
+// continuing the conversation and when the device disconnects.
+func (connection *connectionState) clearHistory() {
+	connection.history = nil
 }
 
 // handleMediaPlayerState stores the volume the device reported for its media player. State messages for any other entity are ignored. The connection's
@@ -361,27 +288,15 @@ func (connection *connectionState) handleMediaPlayerState(data []byte) {
 	connection.mediaPlayerVolumeKnown = true
 }
 
-// activeProviders holds the provider selection, credentials, voice, and region-specific
-// endpoints resolved from the environment at startup. Its zero value uses the ElevenLabs
-// path, which is what tests that never call main() rely on.
-var activeProviders providerConfig
-
-// sttAPIKey returns the API key for the selected STT provider. It is empty when the
-// provider has no key configured, which happens in tests where main() is never called.
-func sttAPIKey() string {
-	if activeProviders.sttProvider == providerSoniox {
-		return activeProviders.sonioxAPIKey
-	}
-	return activeProviders.elevenLabsAPIKey
-}
-
-// webhookURL is the full webhook URL (with embedded credentials) read from WEBHOOK_URL at startup.
-var webhookURL string
-
-// webhookPayload is the JSON template for the webhook POST body, read from WEBHOOK_PAYLOAD at startup.
-// The literal strings $transcript and $device are replaced at call time with the
-// JSON-escaped transcript and the JSON-escaped name of the device that heard it.
-var webhookPayload string
+// sonioxAPIKey, sonioxVoice, sonioxSTTEndpoint and sonioxTTSEndpoint are the Soniox
+// credentials, voice and region-specific endpoints resolved from the environment at
+// startup. They are empty in tests that never call main().
+var (
+	sonioxAPIKey      string
+	sonioxVoice       string
+	sonioxSTTEndpoint string
+	sonioxTTSEndpoint string
+)
 
 // pendingTTSStreams holds, per device name, the response body of the most recently
 // started TTS request for that device, waiting for it to fetch the stream from
@@ -431,13 +346,6 @@ func discardPendingTTSStream(deviceName string, stream io.ReadCloser) {
 	stream.Close()
 }
 
-// webhookClient is used for the main webhook. The amoledesp32 client cancels a run when
-// no pipeline event arrives for 60 seconds, and that timer restarts at STT_END, which is
-// sent just before the webhook call. 45 seconds for the webhook plus up to 10 seconds
-// for the TTS response headers keeps the whole step under that limit, so the device
-// hears error.wav instead of giving up on its own.
-var webhookClient = &http.Client{Timeout: 45 * time.Second}
-
 // shortcutClient is used for shortcut webhooks. Shortcuts hit local services that answer
 // quickly, so 10 seconds only catches a service that is down or hung.
 var shortcutClient = &http.Client{Timeout: 10 * time.Second}
@@ -451,6 +359,186 @@ var ttsClient = func() *http.Client {
 	transport.ResponseHeaderTimeout = 10 * time.Second
 	return &http.Client{Transport: transport}
 }()
+
+// chatClient is used for chat completion requests. Each request carries the overall
+// reply deadline context set in requestReply, which keeps a stalled backend or tool loop
+// under the device's 60 second pipeline timeout.
+var chatClient = &http.Client{}
+
+// chatToolCallFunction is the function name and JSON-encoded arguments of a tool call.
+type chatToolCallFunction struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+// chatToolCall is one function tool call returned by the assistant.
+type chatToolCall struct {
+	ID       string               `json:"id"`
+	Type     string               `json:"type"`
+	Function chatToolCallFunction `json:"function"`
+	// ExtraContent holds provider-specific fields such as Gemini's thought_signature.
+	// It must be echoed back verbatim on assistant messages, because Gemini 3/4 reject
+	// a follow-up request that drops it.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
+}
+
+// chatMessage is one message in the conversation history or a chat completion request.
+type chatMessage struct {
+	Role       string         `json:"role"`
+	Content    string         `json:"content,omitempty"`
+	ToolCalls  []chatToolCall `json:"tool_calls,omitempty"`
+	ToolCallID string         `json:"tool_call_id,omitempty"`
+	// ExtraContent holds provider-specific fields such as Gemini's thought_signature.
+	// It must be echoed back verbatim on assistant messages, because Gemini 3/4 reject
+	// a follow-up request that drops it.
+	ExtraContent json.RawMessage `json:"extra_content,omitempty"`
+}
+
+// backendConfig is one backend entry as written in the -backends file.
+type backendConfig struct {
+	BaseURL      string `json:"base_url"`
+	APIKeyEnv    string `json:"api_key_env"`
+	Model        string `json:"model"`
+	SystemPrompt string `json:"system_prompt"`
+	Tools        bool   `json:"tools"`
+}
+
+// backendsFile is the JSON shape of the -backends file.
+type backendsFile struct {
+	Default  string                   `json:"default"`
+	Devices  map[string]string        `json:"devices"`
+	Backends map[string]backendConfig `json:"backends"`
+}
+
+// chatBackend is a backend with its environment-variable key resolved at startup.
+type chatBackend struct {
+	Name         string
+	BaseURL      string
+	APIKey       string
+	Model        string
+	SystemPrompt string
+	Tools        bool
+}
+
+// backendsConfig maps devices to their resolved backends. A device without an entry uses
+// Default.
+type backendsConfig struct {
+	Default  *chatBackend
+	Devices  map[string]*chatBackend
+	Backends map[string]*chatBackend
+}
+
+// backendForDevice returns the backend configured for deviceName, falling back to the
+// default. It returns nil when no backends were loaded, which happens in recording mode
+// and in tests that never call main().
+func (config *backendsConfig) backendForDevice(deviceName string) *chatBackend {
+	if config == nil {
+		return nil
+	}
+	if backend, ok := config.Devices[deviceName]; ok {
+		return backend
+	}
+	return config.Default
+}
+
+// usesTools reports whether any configured backend has home tools enabled.
+func (config *backendsConfig) usesTools() bool {
+	if config == nil {
+		return false
+	}
+	for _, backend := range config.Backends {
+		if backend.Tools {
+			return true
+		}
+	}
+	if config.Default != nil && config.Default.Tools {
+		return true
+	}
+	for _, backend := range config.Devices {
+		if backend.Tools {
+			return true
+		}
+	}
+	return false
+}
+
+// loadBackends reads and validates the -backends file and resolves each backend's API key
+// from the environment variable named by api_key_env. Any error stops startup because a
+// misconfigured backend would otherwise only fail when the first utterance reaches it.
+func loadBackends(path string) (*backendsConfig, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read backends file: %w", err)
+	}
+	var file backendsFile
+	if err := json.Unmarshal(data, &file); err != nil {
+		return nil, fmt.Errorf("parse backends file: %w", err)
+	}
+	if file.Default == "" {
+		return nil, fmt.Errorf("backends file must name a default backend")
+	}
+	if len(file.Backends) == 0 {
+		return nil, fmt.Errorf("backends file must define at least one backend")
+	}
+
+	resolved := make(map[string]*chatBackend, len(file.Backends))
+	for name, backend := range file.Backends {
+		if backend.BaseURL == "" {
+			return nil, fmt.Errorf("backend %q: base_url is required", name)
+		}
+		if backend.APIKeyEnv == "" {
+			return nil, fmt.Errorf("backend %q: api_key_env is required", name)
+		}
+		if backend.Model == "" {
+			return nil, fmt.Errorf("backend %q: model is required", name)
+		}
+		apiKey := os.Getenv(backend.APIKeyEnv)
+		if apiKey == "" {
+			return nil, fmt.Errorf("backend %q: environment variable %s is empty", name, backend.APIKeyEnv)
+		}
+		resolved[name] = &chatBackend{
+			Name:         name,
+			BaseURL:      strings.TrimRight(backend.BaseURL, "/"),
+			APIKey:       apiKey,
+			Model:        backend.Model,
+			SystemPrompt: backend.SystemPrompt,
+			Tools:        backend.Tools,
+		}
+	}
+
+	defaultBackend, ok := resolved[file.Default]
+	if !ok {
+		return nil, fmt.Errorf("default backend %q is not defined in backends", file.Default)
+	}
+
+	devices := make(map[string]*chatBackend, len(file.Devices))
+	for deviceName, backendName := range file.Devices {
+		backend, ok := resolved[backendName]
+		if !ok {
+			return nil, fmt.Errorf("device %q references unknown backend %q", deviceName, backendName)
+		}
+		devices[deviceName] = backend
+	}
+
+	return &backendsConfig{Default: defaultBackend, Devices: devices, Backends: resolved}, nil
+}
+
+// activeBackends holds the loaded backends. It is nil in recording mode and in tests that
+// never call main().
+var activeBackends *backendsConfig
+
+// homeCommandURL is the secret URL home tool commands are POSTed to. It is required only
+// when a backend has tools enabled, and must never be logged.
+var homeCommandURL string
+
+// homeCommandClient sends home tool commands to Gweet. It only waits for Gweet to accept
+// the request; Gweet is one-way and does not report when the command has run. Redirects
+// are not followed because Gweet is one-way and a 3xx is a failed command.
+var homeCommandClient = &http.Client{
+	CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
 
 // shortcut pairs a compiled regular expression with the URL to POST to when the
 // expression matches a transcript. rawPattern holds the original pattern string
@@ -472,9 +560,13 @@ var shortcutsMutex sync.RWMutex
 // saveShortcuts without threading it through every call.
 var shortcutsFilePath string
 
+// backendsFilePath is the path to the chat backends JSON file, set from the -backends
+// flag.
+var backendsFilePath string
+
 // recordDir is the directory path set from the -record-dir flag. When non-empty,
 // the server operates in recording mode: utterances are saved as WAV files to this
-// directory and the ElevenLabs/webhook env vars are not required.
+// directory and the Soniox and backends configuration are not required.
 var recordDir string
 
 // recordingFileCounter is the global sequential file number for recorded utterances.
@@ -908,9 +1000,6 @@ type pipelineState struct {
 	// run: its RNN state is what gets reset at the start of each run, and the instance
 	// itself is owned by handleConnection. It is nil in tests that never score audio.
 	detector *speech.Detector
-	// deviceName is the ESPHome name of the device this pipeline runs for. It is needed
-	// for the webhook's $device placeholder.
-	deviceName string
 	// active is true while we are collecting audio for the current run.
 	// It is set to false after runPipelineResponse completes so that straggler
 	// audio frames arriving before the device processes RUN_END are silently dropped.
@@ -958,10 +1047,10 @@ type pipelineState struct {
 	// Zero value means no speech has ended yet in this session, in which case startTime
 	// is used for the inter-utterance silence timeout.
 	lastSpeechEndTime time.Time
-	// sttWorker streams audio to the ElevenLabs realtime STT API from a background
+	// sttWorker streams audio to the Soniox realtime STT API from a background
 	// goroutine. Nil when the pipeline is not active or when running in recording mode.
 	sttWorker *sttWorker
-	// transcriptChannel receives the committed transcript text from the ElevenLabs
+	// transcriptChannel receives the finalized transcript text from the Soniox
 	// WebSocket reader goroutine. Buffered with capacity 1 so the goroutine never blocks.
 	transcriptChannel chan string
 }
@@ -1198,6 +1287,7 @@ func main() {
 	// Parse CLI flags before anything else so that -shortcuts, -record-dir, and
 	// -settings are available during startup.
 	flag.StringVar(&shortcutsFilePath, "shortcuts", "", "path to shortcuts JSON file ([regex, url] pairs)")
+	flag.StringVar(&backendsFilePath, "backends", "", "path to chat backends JSON file")
 	flag.StringVar(&recordDir, "record-dir", "", "path to directory for recording utterances as WAV files")
 	flag.StringVar(&settingsFilePath, "settings", "settings.json", "path to settings JSON file")
 	flag.Parse()
@@ -1254,31 +1344,45 @@ func main() {
 		log.Fatalf("API_PASSWORD environment variable is required")
 	}
 
-	// In recording mode the speech provider and webhook vars are unused, so we skip them.
+	// In recording mode the Soniox credentials and chat backends are unused, so we skip
+	// them.
 	if recordDir == "" {
-		providers, err := resolveProviderConfig(
-			os.Getenv("STT_PROVIDER"),
-			os.Getenv("TTS_PROVIDER"),
-			os.Getenv("ELEVENLABS_API_KEY"),
-			os.Getenv("SONIOX_API_KEY"),
-			os.Getenv("SONIOX_REGION"),
-			os.Getenv("SONIOX_VOICE"),
-		)
+		if backendsFilePath == "" {
+			log.Fatalf("-backends flag is required outside recording mode")
+		}
+		loadedBackends, err := loadBackends(backendsFilePath)
 		if err != nil {
-			log.Fatalf("provider configuration: %v", err)
+			log.Fatalf("load backends from %s: %v", backendsFilePath, err)
 		}
-		activeProviders = providers
-		log.Printf("providers: stt=%s tts=%s", activeProviders.sttProvider, activeProviders.ttsProvider)
+		activeBackends = loadedBackends
+		log.Printf("loaded chat backends from %s (default=%s)", backendsFilePath, activeBackends.Default.Name)
+		if activeBackends.usesTools() {
+			homeCommandURL = os.Getenv("HOME_COMMAND_URL")
+			if homeCommandURL == "" {
+				log.Fatalf("HOME_COMMAND_URL environment variable is required when a backend has tools enabled")
+			}
+			log.Printf("home tools enabled")
+		}
 
-		webhookURL = os.Getenv("WEBHOOK_URL")
-		if webhookURL == "" {
-			log.Fatalf("WEBHOOK_URL environment variable is required")
+		sonioxAPIKey = os.Getenv("SONIOX_API_KEY")
+		if sonioxAPIKey == "" {
+			log.Fatalf("SONIOX_API_KEY environment variable is required")
 		}
-
-		webhookPayload = os.Getenv("WEBHOOK_PAYLOAD")
-		if webhookPayload == "" {
-			log.Fatalf("WEBHOOK_PAYLOAD environment variable is required")
+		region := os.Getenv("SONIOX_REGION")
+		if region == "" {
+			region = "us"
 		}
+		sonioxVoice = os.Getenv("SONIOX_VOICE")
+		if sonioxVoice == "" {
+			sonioxVoice = "Sebastian"
+		}
+		sttHost, ttsHost, err := sonioxHosts(region)
+		if err != nil {
+			log.Fatalf("%v", err)
+		}
+		sonioxSTTEndpoint = "wss://" + sttHost + "/transcribe-websocket"
+		sonioxTTSEndpoint = "https://" + ttsHost + "/tts"
+		log.Printf("Soniox: region=%s voice=%s", region, sonioxVoice)
 	} else {
 		if err := os.MkdirAll(recordDir, 0o755); err != nil {
 			log.Fatalf("create record directory %s: %v", recordDir, err)
@@ -1468,9 +1572,9 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	log.Printf("DeviceInfoResponse: name=%q model=%q", deviceInfoResponse.GetName(), deviceInfoResponse.GetModel())
 
 	// deviceName is the ESPHome name from HelloResponse, used as the key that tells
-	// devices apart: it identifies this connection's pending TTS reply and fills the
-	// webhook's $device placeholder. The two name fields can differ on devices that set a
-	// friendly name, so the same field must be used for everything.
+	// devices apart: it identifies this connection's pending TTS reply and the device's
+	// chat backend. The two name fields can differ on devices that set a friendly name,
+	// so the same field must be used for everything.
 	deviceName := helloResponse.GetName()
 	if deviceName == "" {
 		return fmt.Errorf("device reported an empty name in HelloResponse")
@@ -1486,6 +1590,7 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	// entity list read during the handshake names the media player it keeps track of.
 	connection := &connectionState{
 		deviceName: deviceName,
+		backend:    activeBackends.backendForDevice(deviceName),
 	}
 
 	// The VAD detector is created per connection because it carries RNN state for the
@@ -1573,6 +1678,10 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	// would otherwise stay open until this device's next reply replaced it.
 	defer func() { discardPendingTTSStream(deviceName, connection.publishedTTSStream) }()
 
+	// Conversation history belongs to the connection and must not carry over to a
+	// reconnected device, which starts a fresh conversation.
+	defer connection.clearHistory()
+
 	// The read loop can return on a device disconnect or write error while an STT worker
 	// is still dialing or streaming, so always stop it on the way out.
 	defer closeSTTWorker(&pipeline)
@@ -1618,7 +1727,7 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 
 // readFrameWithDeadline sets the read deadline and then reads one frame. The deadline
 // must be set right before the read, not after the previous one: the read loop blocks
-// inside runPipelineResponse while the webhook and TTS run, and a deadline set after
+// inside runPipelineResponse while the reply and TTS run, and a deadline set after
 // the previous read would expire during a long run, so the next read would fail at once
 // and drop a healthy connection.
 func readFrameWithDeadline(conn net.Conn, reader *bufio.Reader) (uint32, []byte, error) {
@@ -1742,6 +1851,7 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		// socket and goroutines, so stop it before clearing the state that references it.
 		closeSTTWorker(pipeline)
 		*pipeline = pipelineState{}
+		connection.clearHistory()
 		return nil
 	}
 
@@ -1751,6 +1861,7 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		// outlive the run.
 		closeSTTWorker(pipeline)
 		*pipeline = pipelineState{}
+		connection.clearHistory()
 		// The device may be stuck in AWAITING_RESPONSE or another non-idle state after
 		// sending start=false. Sending RUN_END ensures its state machine reaches IDLE and
 		// the on_end trigger fires to reset LEDs.
@@ -1776,20 +1887,14 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		log.Printf("reset VAD detector: %v", err)
 	}
 
-	// Start the selected realtime STT WebSocket in the background: the device does not
+	// Start the Soniox realtime STT WebSocket in the background: the device does not
 	// open its microphone until it receives VoiceAssistantResponse below, so dialing
 	// synchronously here would lose whatever the user says while the dial completes.
 	// Recording mode does not use the WebSocket (it saves WAV files instead), so we
-	// skip this when recordDir is set. We also skip when the provider has no key,
-	// which happens in tests where main() is never called.
-	if recordDir == "" && sttAPIKey() != "" {
-		sttURL, err := url.Parse(buildSTTWebSocketURL())
-		if err != nil {
-			// A parse error here means the language setting produced an invalid URL, which
-			// should not happen since we use url.QueryEscape on the language value.
-			log.Fatalf("parse STT WebSocket URL: %v", err)
-		}
-		pipeline.sttWorker = startSTTWorker(activeProviders.sttProvider, sttURL.String(), sttAPIKey(), pipeline.transcriptChannel)
+	// skip this when recordDir is set. We also skip when Soniox has no key, which
+	// happens in tests where main() is never called.
+	if recordDir == "" && sonioxAPIKey != "" {
+		pipeline.sttWorker = startSTTWorker(sonioxSTTEndpoint, sonioxAPIKey, pipeline.transcriptChannel)
 	}
 
 	// port=0 tells the device to stream audio over the API connection rather than UDP.
@@ -1811,13 +1916,12 @@ type sttAudioItem struct {
 	commit    bool
 }
 
-// sttWorker streams pipeline audio to the selected realtime STT WebSocket from its own
+// sttWorker streams pipeline audio to the Soniox realtime STT WebSocket from its own
 // goroutine, so handleVoiceAssistantRequest can answer the device immediately. It owns
 // the dial, the socket, and the ordering of audio chunks; the read side stays in
-// readSTTMessages. Cancelling stops the worker and closes the socket whether the dial is
-// still running or has completed.
+// readSonioxSTTMessages. Cancelling stops the worker and closes the socket whether the
+// dial is still running or has completed.
 type sttWorker struct {
-	provider          string
 	sttURL            string
 	apiKey            string
 	transcriptChannel chan string
@@ -1827,10 +1931,9 @@ type sttWorker struct {
 
 // startSTTWorker starts dialing the STT WebSocket in the background and returns the
 // worker that the rest of the pipeline sends audio to.
-func startSTTWorker(provider string, sttURL string, apiKey string, transcriptChannel chan string) *sttWorker {
+func startSTTWorker(sttURL string, apiKey string, transcriptChannel chan string) *sttWorker {
 	ctx, cancel := context.WithCancel(context.Background())
 	worker := &sttWorker{
-		provider:          provider,
 		sttURL:            sttURL,
 		apiKey:            apiKey,
 		transcriptChannel: transcriptChannel,
@@ -1845,13 +1948,9 @@ func startSTTWorker(provider string, sttURL string, apiKey string, transcriptCha
 // queued audio in order until the worker is cancelled or a write fails.
 func (worker *sttWorker) run(ctx context.Context) {
 	headers := http.Header{}
-	if worker.provider == providerSoniox {
-		// Soniox accepts the key only as a bearer token on the connection; putting it in
-		// the start message is deprecated and will be refused from January 2027.
-		headers.Set("Authorization", "Bearer "+worker.apiKey)
-	} else {
-		headers.Set("xi-api-key", worker.apiKey)
-	}
+	// Soniox accepts the key only as a bearer token on the connection; putting it in
+	// the start message is deprecated and will be refused from January 2027.
+	headers.Set("Authorization", "Bearer "+worker.apiKey)
 	dialer := websocket.Dialer{HandshakeTimeout: sttHandshakeTimeout}
 	dialStart := time.Now()
 	conn, _, err := dialer.DialContext(ctx, worker.sttURL, headers)
@@ -1861,8 +1960,8 @@ func (worker *sttWorker) run(ctx context.Context) {
 			log.Printf("open STT WebSocket: %v", err)
 		}
 		// No reader goroutine exists on this path, so close the channel here to make
-		// waitForTranscript fail fast. Once readSTTMessages starts, it owns closing the
-		// channel so the two cannot close it twice.
+		// waitForTranscript fail fast. Once readSonioxSTTMessages starts, it owns closing
+		// the channel so the two cannot close it twice.
 		close(worker.transcriptChannel)
 		return
 	}
@@ -1875,11 +1974,11 @@ func (worker *sttWorker) run(ctx context.Context) {
 		close(worker.transcriptChannel)
 		return
 	}
-	go readSTTMessages(worker.provider, conn, worker.transcriptChannel)
+	go readSonioxSTTMessages(conn, worker.transcriptChannel)
 
 	// Soniox needs a JSON start message before any audio, and the worker owns the write
 	// order, so it is sent here rather than from the request handler.
-	if worker.provider == providerSoniox && !sendSonioxConfig(conn) {
+	if !sendSonioxConfig(conn) {
 		return
 	}
 
@@ -1888,9 +1987,9 @@ func (worker *sttWorker) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case item := <-worker.audioChannel:
-			if !sendSTTChunk(worker.provider, conn, item.audioData, item.commit) {
-				// Returning closes the socket, which makes readSTTMessages return and close
-				// the transcript channel, so the run fails fast rather than timing out.
+			if !sendSTTChunk(conn, item.audioData, item.commit) {
+				// Returning closes the socket, which makes readSonioxSTTMessages return and
+				// close the transcript channel, so the run fails fast rather than timing out.
 				return
 			}
 		}
@@ -1926,82 +2025,12 @@ func closeSTTWorker(pipeline *pipelineState) {
 	}
 }
 
-// readSTTMessages reads messages from the selected realtime STT WebSocket until a
-// transcript arrives or the connection closes. When a transcript arrives, its text is
-// sent to transcriptChannel and the function returns. If the connection drops before a
-// transcript arrives, the channel is closed so waitForTranscript can fail fast instead of
-// waiting for the full timeout.
-func readSTTMessages(provider string, conn *websocket.Conn, transcriptChannel chan string) {
-	if provider == providerSoniox {
-		readSonioxSTTMessages(conn, transcriptChannel)
-		return
-	}
-	readElevenLabsSTTMessages(conn, transcriptChannel)
-}
-
-// readElevenLabsSTTMessages reads ElevenLabs realtime STT messages. Short voice commands
-// sometimes produce partial_transcript messages but an empty committed_transcript, so the
-// last partial is kept as a fallback.
-func readElevenLabsSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
-	lastPartialText := ""
-	for {
-		_, messageBytes, err := conn.ReadMessage()
-		if err != nil {
-			// The connection dropped before a committed_transcript arrived (or was closed
-			// when the STT worker was cancelled on a non-finalization path like pre-speech
-			// timeout). Closing the channel lets waitForTranscript fail immediately.
-			log.Printf("STT WebSocket read: %v", err)
-			close(transcriptChannel)
-			return
-		}
-
-		var message struct {
-			MessageType string `json:"message_type"`
-			Text        string `json:"text"`
-			Error       string `json:"error"`
-		}
-		if err := json.Unmarshal(messageBytes, &message); err != nil {
-			log.Printf("STT WebSocket: unmarshal message: %v", err)
-			continue
-		}
-
-		if message.Error != "" {
-			log.Printf("STT WebSocket: error from server: type=%q error=%q", message.MessageType, message.Error)
-		}
-
-		switch message.MessageType {
-		case "committed_transcript":
-			text := message.Text
-			if text == "" {
-				text = lastPartialText
-				log.Printf("STT WebSocket: committed_transcript empty, falling back to last partial: %q", text)
-			} else {
-				log.Printf("STT WebSocket: committed_transcript: %q", text)
-			}
-			select {
-			case transcriptChannel <- text:
-			default:
-				// Channel already has a value (shouldn't happen in normal flow, but guard anyway).
-				log.Printf("STT WebSocket: transcriptChannel full, discarding duplicate transcript")
-			}
-			return
-		case "partial_transcript":
-			if message.Text != "" {
-				lastPartialText = message.Text
-			}
-			log.Printf("STT WebSocket: received message: %s", messageBytes)
-		case "session_started":
-			log.Printf("STT WebSocket: session started")
-		default:
-			log.Printf("STT WebSocket: received message: %s", messageBytes)
-		}
-	}
-}
-
 // readSonioxSTTMessages reads Soniox realtime STT responses and accumulates final token
 // text until the server emits the <fin> marker that acknowledges a finalize request.
 // Non-final tokens are provisional and are deliberately dropped: the final version of
-// each token is sent exactly once, so only final tokens can be concatenated safely.
+// each token is sent exactly once, so only final tokens can be concatenated safely. If the
+// connection drops before a transcript arrives, the channel is closed so waitForTranscript
+// can fail fast instead of waiting for the full timeout.
 func readSonioxSTTMessages(conn *websocket.Conn, transcriptChannel chan string) {
 	var finalText strings.Builder
 	for {
@@ -2179,7 +2208,7 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 					pipeline.peakSilenceRunProbability)
 				pipeline.active = false
 				// Commit the transcript: queue a commit after all audio queued so far so
-				// ElevenLabs finalizes transcription with the complete utterance.
+				// Soniox finalizes transcription with the complete utterance.
 				if pipeline.sttWorker != nil {
 					pipeline.sttWorker.enqueue(sttAudioItem{commit: true})
 				}
@@ -2196,6 +2225,9 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 			preSpeechTimeout, pipeline.peakSpeechProbability, speechStartThreshold,
 			pipeline.firstAudioTime.Sub(pipeline.startTime))
 		pipeline.active = false
+		// The run ended without going through runPipelineResponse, so clear the
+		// conversation here; otherwise the next unrelated wake word would continue it.
+		connection.clearHistory()
 		// No transcript will ever arrive, so stop the worker now rather than leaving its
 		// socket and goroutines running until the device disconnects.
 		closeSTTWorker(pipeline)
@@ -2215,7 +2247,7 @@ func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipeline
 			pipeline.peakSpeechProbability, pipeline.peakSilenceRunProbability,
 			pipeline.consecutiveSilenceFrames)
 		pipeline.active = false
-		// Commit the transcript even on the hard cap so ElevenLabs finalizes what it has.
+		// Commit the transcript even on the hard cap so Soniox finalizes what it has.
 		if pipeline.sttWorker != nil {
 			pipeline.sttWorker.enqueue(sttAudioItem{commit: true})
 		}
@@ -2326,6 +2358,7 @@ func handleRecordingAudio(writer io.Writer, data []byte, pipeline *pipelineState
 				}
 			}
 			pipeline.active = false
+			connection.clearHistory()
 			// The device needs a brief pause before RUN_END, otherwise it stays
 			// in the "processing" state (blinking white). Without this delay the
 			// event arrives before the device has finished processing the last
@@ -2412,6 +2445,154 @@ func buildWAV(pcmData []byte) []byte {
 // connection cannot block the worker indefinitely.
 const sttWriteTimeout = 5 * time.Second
 
+// sonioxContextGeneralItem is one key-value fact in the Soniox context general section.
+type sonioxContextGeneralItem struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// sonioxContext is the structured context sent to Soniox to improve recognition of the
+// home's device names and commands.
+type sonioxContext struct {
+	General []sonioxContextGeneralItem `json:"general"`
+	Text    string                     `json:"text"`
+	Terms   []string                   `json:"terms"`
+}
+
+// sonioxHomeContext steers transcription of home voice commands. It must stay in sync with
+// the home tool definitions added in a later ticket, because Soniox is told to expect the
+// tools' device names and actions. The last sentence of Text is needed because some
+// devices are configured with a general assistant backend, so the context must not push
+// general questions toward home commands.
+var sonioxHomeContext = sonioxContext{
+	General: []sonioxContextGeneralItem{
+		{Key: "domain", Value: "home automation voice assistant"},
+		{Key: "rooms", Value: "bedroom, living room, office, hallway, kitchen"},
+	},
+	Text: "Short spoken commands to a home voice assistant: turning lights on and off, dimming lights to a percentage, turning the living room lamp, the living room TV, the bedroom projector, the christmas tree and the robot vacuum on or off, turning home automation on or off, opening the building door, and changing the speaker volume. The speaker sometimes asks general questions too.",
+	Terms: []string{
+		"living room lamp",
+		"bedroom projector",
+		"christmas tree",
+		"vacuum",
+		"brightness",
+		"building door",
+	},
+}
+
+// Home tool enum values. Keep these and the commands in homeToolCommand in sync with
+// brain2's gweet @action regexes and with sonioxHomeContext.
+var (
+	allLightRooms = []string{"bedroom", "livingroom", "office", "hallway", "kitchen", "all"}
+	lightRooms    = []string{"bedroom", "livingroom", "office", "hallway", "kitchen"}
+	onOffStates   = []string{"on", "off"}
+	homeDevices   = []string{"livingroom lamp", "livingroom tv", "bedroom projector", "christmas tree", "vacuum"}
+)
+
+type chatToolDefinition struct {
+	Type     string           `json:"type"`
+	Function chatToolFunction `json:"function"`
+}
+
+type chatToolFunction struct {
+	Name        string             `json:"name"`
+	Description string             `json:"description"`
+	Parameters  chatToolParameters `json:"parameters"`
+}
+
+type chatToolParameters struct {
+	Type       string                      `json:"type"`
+	Properties map[string]chatToolProperty `json:"properties"`
+	Required   []string                    `json:"required,omitempty"`
+}
+
+type chatToolProperty struct {
+	Type        string   `json:"type"`
+	Description string   `json:"description,omitempty"`
+	Enum        []string `json:"enum,omitempty"`
+	Minimum     *int     `json:"minimum,omitempty"`
+	Maximum     *int     `json:"maximum,omitempty"`
+}
+
+// homeToolDefinitions are the function tools offered to backends with tools enabled. The
+// enum values are fixed here so the model cannot invent rooms, devices or states.
+var homeToolDefinitions = []chatToolDefinition{
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "set_lights",
+			Description: "Turn the lights in a room on or off, or all lights at once.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"room":  {Type: "string", Enum: allLightRooms, Description: "The room, or all for every room."},
+					"state": {Type: "string", Enum: onOffStates, Description: "Whether to turn the lights on or off."},
+				},
+				Required: []string{"room", "state"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "set_light_brightness",
+			Description: "Set the brightness of the lights in a room as a percentage.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"room":    {Type: "string", Enum: lightRooms, Description: "The room."},
+					"percent": {Type: "integer", Description: "Brightness from 0 to 100.", Minimum: intPointer(0), Maximum: intPointer(100)},
+				},
+				Required: []string{"room", "percent"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "set_device",
+			Description: "Turn a named device on or off.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"device": {Type: "string", Enum: homeDevices, Description: "The device to switch."},
+					"state":  {Type: "string", Enum: onOffStates, Description: "Whether to turn the device on or off."},
+				},
+				Required: []string{"device", "state"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "set_automation",
+			Description: "Turn home automation on or off.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"state": {Type: "string", Enum: onOffStates, Description: "Whether to turn automation on or off."},
+				},
+				Required: []string{"state"},
+			},
+		},
+	},
+	{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "open_building_door",
+			Description: "Open the building door.",
+			Parameters: chatToolParameters{
+				Type:       "object",
+				Properties: map[string]chatToolProperty{},
+			},
+		},
+	},
+}
+
+func intPointer(value int) *int {
+	return &value
+}
+
 // sendSonioxConfig sends the JSON start message that configures a Soniox transcription
 // session. It must be the first message on the connection, before any audio. The stream
 // uses manual finalization, so endpoint detection stays off and the pipeline decides when
@@ -2422,17 +2603,19 @@ func sendSonioxConfig(conn *websocket.Conn) bool {
 	settingsMutex.RUnlock()
 
 	message := struct {
-		Model         string   `json:"model"`
-		AudioFormat   string   `json:"audio_format"`
-		SampleRate    int      `json:"sample_rate"`
-		NumChannels   int      `json:"num_channels"`
-		LanguageHints []string `json:"language_hints"`
+		Model         string        `json:"model"`
+		AudioFormat   string        `json:"audio_format"`
+		SampleRate    int           `json:"sample_rate"`
+		NumChannels   int           `json:"num_channels"`
+		LanguageHints []string      `json:"language_hints"`
+		Context       sonioxContext `json:"context"`
 	}{
 		Model:         "stt-rt-v6",
 		AudioFormat:   "pcm_s16le",
 		SampleRate:    16000,
 		NumChannels:   1,
 		LanguageHints: []string{language},
+		Context:       sonioxHomeContext,
 	}
 	messageBytes, err := json.Marshal(message)
 	if err != nil {
@@ -2447,56 +2630,29 @@ func sendSonioxConfig(conn *websocket.Conn) bool {
 	return true
 }
 
-// sendSTTChunk sends a single PCM audio chunk to the selected realtime STT WebSocket.
-// When commit is true, the message signals the provider to finalize transcription.
-// ElevenLabs takes base64 audio in a JSON envelope; Soniox takes raw binary frames and a
-// separate finalize control message. Returns true on success, false on any error (which is
-// also logged). The STT worker stops sending on false because the run will fail when the
-// read side closes.
-func sendSTTChunk(provider string, conn *websocket.Conn, audioData []byte, commit bool) bool {
-	if provider == providerSoniox {
-		conn.SetWriteDeadline(time.Now().Add(sttWriteTimeout))
-		messageType := websocket.BinaryMessage
-		payload := audioData
-		if commit {
-			messageType = websocket.TextMessage
-			payload = []byte(`{"type":"finalize"}`)
-		}
-		if err := conn.WriteMessage(messageType, payload); err != nil {
-			log.Printf("sendSTTChunk: write message: %v", err)
-			return false
-		}
-		return true
-	}
-
-	message := struct {
-		MessageType string `json:"message_type"`
-		AudioBase64 string `json:"audio_base_64"`
-		Commit      bool   `json:"commit"`
-		SampleRate  int    `json:"sample_rate"`
-	}{
-		MessageType: "input_audio_chunk",
-		AudioBase64: base64.StdEncoding.EncodeToString(audioData),
-		Commit:      commit,
-		SampleRate:  16000,
-	}
-	messageBytes, err := json.Marshal(message)
-	if err != nil {
-		log.Printf("sendSTTChunk: marshal message: %v", err)
-		return false
-	}
+// sendSTTChunk sends a single PCM audio chunk to the Soniox realtime STT WebSocket.
+// Soniox takes raw binary frames and a separate finalize control message when commit is
+// true. Returns true on success, false on any error (which is also logged). The STT worker
+// stops sending on false because the run will fail when the read side closes.
+func sendSTTChunk(conn *websocket.Conn, audioData []byte, commit bool) bool {
 	conn.SetWriteDeadline(time.Now().Add(sttWriteTimeout))
-	if err := conn.WriteMessage(websocket.TextMessage, messageBytes); err != nil {
+	messageType := websocket.BinaryMessage
+	payload := audioData
+	if commit {
+		messageType = websocket.TextMessage
+		payload = []byte(`{"type":"finalize"}`)
+	}
+	if err := conn.WriteMessage(messageType, payload); err != nil {
 		log.Printf("sendSTTChunk: write message: %v", err)
 		return false
 	}
 	return true
 }
 
-// waitForTranscript waits up to sttTranscriptTimeout for the committed transcript from the
-// ElevenLabs realtime STT WebSocket. Returns the transcript text, or an error if the
-// timeout elapses, the channel is closed (connection dropped), or the pipeline has no
-// transcript channel.
+// waitForTranscript waits up to sttTranscriptTimeout for the finalized transcript from the
+// Soniox realtime STT WebSocket. Returns the transcript text, or an error if the timeout
+// elapses, the channel is closed (connection dropped), or the pipeline has no transcript
+// channel.
 func waitForTranscript(pipeline *pipelineState) (string, error) {
 	if pipeline.transcriptChannel == nil {
 		return "", fmt.Errorf("no STT transcript channel (pipeline not initialized)")
@@ -2504,8 +2660,8 @@ func waitForTranscript(pipeline *pipelineState) (string, error) {
 	select {
 	case transcript, ok := <-pipeline.transcriptChannel:
 		if !ok {
-			// Channel was closed by readSTTMessages because the connection dropped before
-			// a committed_transcript arrived.
+			// Channel was closed by readSonioxSTTMessages because the connection dropped
+			// before a finalized transcript arrived.
 			return "", fmt.Errorf("STT WebSocket connection closed before transcript arrived")
 		}
 		return transcript, nil
@@ -2514,67 +2670,312 @@ func waitForTranscript(pipeline *pipelineState) (string, error) {
 	}
 }
 
-// jsonEscape returns s as the contents of a JSON string literal, with the surrounding
-// quotes removed, so it can be substituted into a JSON template. json.Marshal on a string
-// escapes quotes, backslashes, control characters and HTML-significant characters.
-func jsonEscape(s string) string {
-	escapedBytes, err := json.Marshal(s)
-	if err != nil {
-		// json.Marshal only fails on invalid UTF-8 or cycles in composed values, neither of
-		// which can happen to a string, so the error path is unreachable.
-		panic(fmt.Sprintf("JSON-escape string %q: %v", s, err))
+// maxChatModelCalls bounds how many model calls one request can make while following
+// tool calls, so a model that keeps calling tools cannot loop indefinitely.
+const maxChatModelCalls = 5
+
+// chatReplyTimeout bounds all model calls and home tool sends for one spoken reply.
+const chatReplyTimeout = 45 * time.Second
+
+// requestReply sends the device's conversation history plus transcript to its chat
+// backend and returns the assistant's reply text. When the backend has tools enabled and
+// the assistant calls them, each call is carried out and its result sent back to the
+// model until it produces a final text reply. The whole turn, including tool calls and
+// tool results, is added to the history only once the backend answers successfully.
+func (connection *connectionState) requestReply(transcript string) (string, error) {
+	backend := connection.backend
+	if backend == nil {
+		return "", fmt.Errorf("no chat backend configured for device %q", connection.deviceName)
 	}
-	return string(escapedBytes[1 : len(escapedBytes)-1])
+
+	ctx, cancel := context.WithTimeout(context.Background(), chatReplyTimeout)
+	defer cancel()
+
+	messages := make([]chatMessage, 0, len(connection.history)+2)
+	if backend.SystemPrompt != "" {
+		messages = append(messages, chatMessage{Role: "system", Content: backend.SystemPrompt})
+	}
+	messages = append(messages, connection.history...)
+	messages = append(messages, chatMessage{Role: "user", Content: transcript})
+
+	turnMessages := []chatMessage{{Role: "user", Content: transcript}}
+	for callIndex := 1; callIndex <= maxChatModelCalls; callIndex++ {
+		log.Printf("chat request: device=%q backend=%s model=%s call=%d",
+			connection.deviceName, backend.Name, backend.Model, callIndex)
+		assistantMessage, err := callChatCompletion(ctx, backend, messages)
+		if err != nil {
+			return "", err
+		}
+		if len(assistantMessage.ToolCalls) == 0 {
+			reply := assistantMessage.Content
+			log.Printf("chat response: device=%q backend=%s model=%s reply=%q",
+				connection.deviceName, backend.Name, backend.Model, reply)
+			// Reuse the received message so provider fields such as extra_content stay
+			// in the history for the next turn.
+			assistantMessage.Role = "assistant"
+			assistantMessage.ToolCalls = nil
+			turnMessages = append(turnMessages, assistantMessage)
+			connection.history = append(connection.history, turnMessages...)
+			return reply, nil
+		}
+		if !backend.Tools {
+			return "", fmt.Errorf("chat backend %q returned tool calls while tools are disabled", backend.Name)
+		}
+
+		// Do not execute tool calls from the last allowed model call: the request has
+		// no room left to report a final reply, so it ends in an error sound and must
+		// not have side effects.
+		if callIndex == maxChatModelCalls {
+			break
+		}
+
+		assistantMessage.Role = "assistant"
+		for index := range assistantMessage.ToolCalls {
+			if assistantMessage.ToolCalls[index].Type == "" {
+				assistantMessage.ToolCalls[index].Type = "function"
+			}
+		}
+		messages = append(messages, assistantMessage)
+		turnMessages = append(turnMessages, assistantMessage)
+		for _, toolCall := range assistantMessage.ToolCalls {
+			toolResult := executeHomeToolCall(ctx, toolCall)
+			toolMessage := chatMessage{
+				Role:       "tool",
+				ToolCallID: toolCall.ID,
+				Content:    toolResult,
+			}
+			messages = append(messages, toolMessage)
+			turnMessages = append(turnMessages, toolMessage)
+		}
+	}
+
+	return "", fmt.Errorf("chat backend %q exceeded %d model calls without a final reply", backend.Name, maxChatModelCalls)
 }
 
-// postWebhook sends the transcript to the configured webhook URL as a JSON POST request
-// for the device that heard it. It returns the "response" field from the JSON response
-// body, or "" if the field is absent.
-func postWebhook(transcript string, deviceName string) (string, error) {
-	// A single pass over the template means the substituted values are never
-	// rescanned: a transcript that happens to contain the literal text "$device" reaches
-	// the webhook unchanged instead of being mistaken for a placeholder.
-	payloadBody := strings.NewReplacer(
-		"$device", jsonEscape(deviceName),
-		"$transcript", jsonEscape(transcript),
-	).Replace(webhookPayload)
-
-	response, err := webhookClient.Post(webhookURL, "application/json", bytes.NewReader([]byte(payloadBody)))
+// callChatCompletion makes one non-streaming chat completion request and returns the
+// assistant message, including any tool calls.
+func callChatCompletion(ctx context.Context, backend *chatBackend, messages []chatMessage) (chatMessage, error) {
+	payload := struct {
+		Model    string               `json:"model"`
+		Messages []chatMessage        `json:"messages"`
+		Tools    []chatToolDefinition `json:"tools,omitempty"`
+	}{
+		Model:    backend.Model,
+		Messages: messages,
+	}
+	if backend.Tools {
+		payload.Tools = homeToolDefinitions
+	}
+	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
-		return "", fmt.Errorf("webhook POST: %w", err)
+		return chatMessage{}, fmt.Errorf("marshal chat request: %w", err)
+	}
+
+	endpoint := backend.BaseURL + "/chat/completions"
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payloadBytes))
+	if err != nil {
+		return chatMessage{}, fmt.Errorf("create chat request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Authorization", "Bearer "+backend.APIKey)
+
+	response, err := chatClient.Do(request)
+	if err != nil {
+		return chatMessage{}, fmt.Errorf("chat request to backend %q: %w", backend.Name, err)
 	}
 	defer response.Body.Close()
 
-	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(response.Body)
-		return "", fmt.Errorf("webhook returned status %d: %s", response.StatusCode, body)
+	if response.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(response.Body, 4*1024))
+		return chatMessage{}, fmt.Errorf("chat backend %q returned status %d: %s", backend.Name, response.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	body, err := io.ReadAll(response.Body)
 	if err != nil {
-		return "", fmt.Errorf("read webhook response body: %w", err)
+		return chatMessage{}, fmt.Errorf("read chat response from backend %q: %w", backend.Name, err)
 	}
-	log.Printf("webhook response: %s", body)
-
 	var result struct {
-		Response string `json:"response"`
+		Choices []struct {
+			Message chatMessage `json:"message"`
+		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &result); err != nil {
-		// A non-JSON body (e.g. plain "OK") is not an error; the response text is just empty.
-		log.Printf("webhook response is not JSON, treating as empty response: %v", err)
-		return "", nil
+		return chatMessage{}, fmt.Errorf("parse chat response from backend %q: %w", backend.Name, err)
 	}
-
-	return result.Response, nil
+	if len(result.Choices) == 0 {
+		return chatMessage{}, fmt.Errorf("chat backend %q returned no choices", backend.Name)
+	}
+	return result.Choices[0].Message, nil
 }
 
-// runPipelineResponse waits for the committed transcript from the ElevenLabs realtime STT
-// WebSocket, posts it to the webhook, and sends the remaining pipeline events to the device.
-// When the webhook returns a non-empty response text, it opens the TTS audio stream and the
-// device plays ttsResponseURL; otherwise the device plays ttsURL (tone.wav). On any failure
-// it plays errorURL with a VOICE_ASSISTANT_ERROR event. On the first write error, it stops
-// sending further events and returns immediately.
+// executeHomeToolCall validates one tool call and carries it out, returning the text sent
+// back to the model. Invalid arguments and failed sends become a failed tool result
+// rather than a Go error, so the model can correct itself and try again.
+func executeHomeToolCall(ctx context.Context, toolCall chatToolCall) string {
+	command, err := homeToolCommand(toolCall.Function.Name, toolCall.Function.Arguments)
+	if err != nil {
+		log.Printf("home tool %s rejected: %v", toolCall.Function.Name, err)
+		return "failed: " + err.Error()
+	}
+	log.Printf("home command %q (tool %s)", command, toolCall.Function.Name)
+	if err := sendHomeCommand(ctx, command); err != nil {
+		log.Printf("home command %q failed: %v", command, err)
+		return "failed: " + err.Error()
+	}
+	return fmt.Sprintf("command sent: %s (this only means the command was sent, not that it is done)", command)
+}
+
+// homeToolCommand maps a tool call's name and JSON arguments to the exact brain2 gweet
+// command string. Invalid arguments are reported as errors so the tool result tells the
+// model what to fix.
+func homeToolCommand(name string, arguments string) (string, error) {
+	switch name {
+	case "set_lights":
+		var argumentsValue struct {
+			Room  string `json:"room"`
+			State string `json:"state"`
+		}
+		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+			return "", err
+		}
+		if err := validateEnum("room", argumentsValue.Room, allLightRooms); err != nil {
+			return "", err
+		}
+		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s lights %s", argumentsValue.Room, argumentsValue.State), nil
+
+	case "set_light_brightness":
+		var argumentsValue struct {
+			Room    string `json:"room"`
+			Percent *int   `json:"percent"`
+		}
+		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+			return "", err
+		}
+		if err := validateEnum("room", argumentsValue.Room, lightRooms); err != nil {
+			return "", err
+		}
+		if argumentsValue.Percent == nil {
+			return "", fmt.Errorf("invalid arguments: percent is required")
+		}
+		if *argumentsValue.Percent < 0 || *argumentsValue.Percent > 100 {
+			return "", fmt.Errorf("invalid percent %d (must be between 0 and 100)", *argumentsValue.Percent)
+		}
+		return fmt.Sprintf("%s lights brightness %d", argumentsValue.Room, *argumentsValue.Percent), nil
+
+	case "set_device":
+		var argumentsValue struct {
+			Device string `json:"device"`
+			State  string `json:"state"`
+		}
+		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+			return "", err
+		}
+		if err := validateEnum("device", argumentsValue.Device, homeDevices); err != nil {
+			return "", err
+		}
+		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s %s", argumentsValue.Device, argumentsValue.State), nil
+
+	case "set_automation":
+		var argumentsValue struct {
+			State string `json:"state"`
+		}
+		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+			return "", err
+		}
+		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
+			return "", err
+		}
+		return "auto " + argumentsValue.State, nil
+
+	case "open_building_door":
+		if strings.TrimSpace(arguments) != "" {
+			var argumentsValue struct{}
+			if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+				return "", err
+			}
+		}
+		return "building door open", nil
+
+	default:
+		return "", fmt.Errorf("unknown tool %q", name)
+	}
+}
+
+// decodeToolArguments parses a tool call's JSON arguments. An empty arguments string is
+// treated as an empty object because some models omit the argument object for tools that
+// take none.
+func decodeToolArguments(arguments string, destination any) error {
+	if strings.TrimSpace(arguments) == "" {
+		arguments = "{}"
+	}
+	if err := json.Unmarshal([]byte(arguments), destination); err != nil {
+		return fmt.Errorf("invalid arguments: %w", err)
+	}
+	return nil
+}
+
+func validateEnum(field string, value string, allowed []string) error {
+	for _, candidate := range allowed {
+		if value == candidate {
+			return nil
+		}
+	}
+	return fmt.Errorf("invalid %s %q (must be one of %s)", field, value, strings.Join(allowed, ", "))
+}
+
+// sendHomeCommand POSTs one command to HOME_COMMAND_URL as its query parameter. Gweet is
+// one-way, so a 2xx only means the command was sent, not that it has run. The URL is a
+// secret and is never included in errors or logs.
+func sendHomeCommand(ctx context.Context, command string) error {
+	parsed, err := url.Parse(homeCommandURL)
+	if err != nil {
+		return fmt.Errorf("invalid home command URL")
+	}
+	query := parsed.Query()
+	query.Set("command", command)
+	parsed.RawQuery = query.Encode()
+
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), nil)
+	if err != nil {
+		return fmt.Errorf("invalid home command URL")
+	}
+	response, err := homeCommandClient.Do(request)
+	if err != nil {
+		// http.Client wraps transport errors in a *url.Error whose text includes the
+		// secret URL, so unwrap to the underlying error before reporting it.
+		if urlError, ok := err.(*url.Error); ok {
+			err = urlError.Err
+		}
+		return fmt.Errorf("request failed: %v", err)
+	}
+	defer response.Body.Close()
+
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("home command returned status %d", response.StatusCode)
+	}
+	return nil
+}
+
+// runPipelineResponse waits for the finalized transcript from the Soniox realtime STT
+// WebSocket, requests a reply, and sends the remaining pipeline events to the device.
+// When the reply text is non-empty, it opens the TTS audio stream and the device plays
+// ttsResponseURL; otherwise the device plays ttsURL (tone.wav). On any failure it plays
+// errorURL with a VOICE_ASSISTANT_ERROR event. On the first write error, it stops sending
+// further events and returns immediately.
 func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
+	keepHistory := false
+	defer func() {
+		if !keepHistory {
+			connection.clearHistory()
+		}
+	}()
+
 	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_VAD_END, nil); err != nil {
 		return err
 	}
@@ -2633,8 +3034,8 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return err
 	}
 
-	// Volume commands are handled here, before shortcuts, so that no shortcut or webhook
-	// is ever consulted for them.
+	// Volume commands are handled here, before shortcuts, so that no shortcut or reply
+	// backend is ever consulted for them.
 	switch command, level := parseVolumeCommand(transcript); command {
 	case volumeCommandNone:
 		if strings.Contains(strings.ToLower(transcript), "volume") {
@@ -2647,7 +3048,8 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return applyVolumeCommand(writer, connection, command, level, ttsURL, errorURL)
 	}
 
-	// Check shortcuts before the webhook. If a shortcut matches, skip the webhook entirely.
+	// Check shortcuts before the reply backend. If a shortcut matches, skip the backend
+	// entirely.
 	if matched, err := tryShortcut(transcript); matched {
 		if err != nil {
 			log.Printf("shortcut error: %v", err)
@@ -2657,9 +3059,9 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return playTone(writer, ttsURL)
 	}
 
-	responseText, err := postWebhook(transcript, connection.deviceName)
+	responseText, err := connection.requestReply(transcript)
 	if err != nil {
-		log.Printf("postWebhook error: %v", err)
+		log.Printf("chat request error: %v", err)
 		return sendPipelineError(writer, err.Error(), errorURL)
 	}
 
@@ -2708,7 +3110,11 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 		return err
 	}
 	pendingStream = nil
-	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+	if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil); err != nil {
+		return err
+	}
+	keepHistory = continueConversation
+	return nil
 }
 
 // playTone ends a run that needs no spoken answer by playing the confirmation tone:
@@ -2895,7 +3301,7 @@ func isClosingPunctuation(r rune) bool {
 	return unicode.Is(unicode.Pe, r) || unicode.Is(unicode.Pf, r) || r == '"' || r == '\''
 }
 
-// isQuestion reports whether a webhook reply asks the user something. It looks at the
+// isQuestion reports whether a reply asks the user something. It looks at the
 // last character that is neither whitespace nor closing punctuation, so a question
 // wrapped in quotes or followed by a closing bracket still counts.
 func isQuestion(text string) bool {
@@ -2932,7 +3338,7 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 	}
 	defer stream.Close()
 
-	// The handler can block in Read until ElevenLabs produces more audio, so closing the
+	// The handler can block in Read until Soniox produces more audio, so closing the
 	// upstream stream when the device goes away is the only way to stop the transfer
 	// promptly; writes alone only fail once there is something to write.
 	stopClose := context.AfterFunc(r.Context(), func() { stream.Close() })
@@ -2961,47 +3367,27 @@ func handleTTSAudio(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// openTTSSpeechStream starts a streaming TTS request with the selected provider and
-// returns the response body once the headers arrive. The caller owns the returned stream
-// and must close it. Using a streaming endpoint lets the device start playing while the
-// rest of the reply is still being generated.
+// openTTSSpeechStream starts a streaming Soniox TTS request and returns the response body
+// once the headers arrive. The caller owns the returned stream and must close it. Using a
+// streaming endpoint lets the device start playing while the rest of the reply is still
+// being generated.
 func openTTSSpeechStream(text string) (io.ReadCloser, error) {
 	settingsMutex.RLock()
 	speed := currentSettings.TtsSpeed
 	language := currentSettings.SttLanguage
 	settingsMutex.RUnlock()
 
-	var endpoint string
-	var headers map[string]string
-	var payload map[string]interface{}
-	if activeProviders.ttsProvider == providerSoniox {
-		endpoint = activeProviders.sonioxTTSEndpoint
-		headers = map[string]string{
-			"Content-Type":  "application/json",
-			"Authorization": "Bearer " + activeProviders.sonioxAPIKey,
-		}
-		payload = map[string]interface{}{
-			"model":        "tts-rt-v2",
-			"text":         text,
-			"voice":        activeProviders.sonioxVoice,
-			"language":     language,
-			"audio_format": "mp3",
-			"speed":        speed,
-		}
-	} else {
-		endpoint = "https://api.elevenlabs.io/v1/text-to-speech/bIHbv24MWmeRgasZH58o/stream"
-		headers = map[string]string{
-			"Content-Type": "application/json",
-			"xi-api-key":   activeProviders.elevenLabsAPIKey,
-			"Accept":       "audio/mpeg",
-		}
-		payload = map[string]interface{}{
-			"text":     text,
-			"model_id": "eleven_flash_v2_5",
-			"voice_settings": map[string]interface{}{
-				"speed": speed,
-			},
-		}
+	headers := map[string]string{
+		"Content-Type":  "application/json",
+		"Authorization": "Bearer " + sonioxAPIKey,
+	}
+	payload := map[string]interface{}{
+		"model":        "tts-rt-v2",
+		"text":         text,
+		"voice":        sonioxVoice,
+		"language":     language,
+		"audio_format": "mp3",
+		"speed":        speed,
 	}
 
 	payloadBytes, err := json.Marshal(payload)
@@ -3010,7 +3396,7 @@ func openTTSSpeechStream(text string) (io.ReadCloser, error) {
 	}
 	log.Printf("TTS request payload: %s", payloadBytes)
 
-	request, err := http.NewRequest("POST", endpoint, bytes.NewReader(payloadBytes))
+	request, err := http.NewRequest("POST", sonioxTTSEndpoint, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return nil, fmt.Errorf("create TTS request: %w", err)
 	}

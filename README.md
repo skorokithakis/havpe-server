@@ -3,16 +3,16 @@
 A standalone Go server that replaces Home Assistant as the voice pipeline
 backend for the [Home Assistant Voice PE](https://www.home-assistant.io/voice-pe/)
 device. It connects directly to each device over the ESPHome native API,
-captures microphone audio, transcribes it with the selected STT provider
-(ElevenLabs or Soniox), posts the transcript to a webhook (e.g. a chatbot), and
-plays back the TTS response.
+captures microphone audio, transcribes it with Soniox, sends the transcript to
+an OpenAI-compatible chat completions backend (optionally with home-control
+tools), and plays back the reply with Soniox TTS.
 
 
 ## Prerequisites
 
 - Docker
-- An ElevenLabs or Soniox API key for whichever speech providers you select
-- A webhook URL that accepts a JSON POST and returns a response
+- A Soniox API key
+- An API key for the chat backend, for example Gemini
 - One or more Voice PE devices on the same network, reachable on port 6053
 
 
@@ -41,28 +41,29 @@ lines. Then re-flash the firmware to the device.
 
 | Variable             | Required | Description                                                                                    |
 |----------------------|----------|------------------------------------------------------------------------------------------------|
-| `STT_PROVIDER`       | No       | Speech-to-text provider: `elevenlabs` (default) or `soniox`.                                   |
-| `TTS_PROVIDER`       | No       | Text-to-speech provider: `elevenlabs` (default) or `soniox`.                                   |
-| `ELEVENLABS_API_KEY` | No       | Your ElevenLabs API key. Required only when `STT_PROVIDER` or `TTS_PROVIDER` is `elevenlabs`.  |
-| `SONIOX_API_KEY`     | No       | Your Soniox API key. Required only when `STT_PROVIDER` or `TTS_PROVIDER` is `soniox`.          |
+| `SONIOX_API_KEY`     | Yes*     | Your Soniox API key. Not required in recording mode.                                           |
 | `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
-| `WEBHOOK_URL`        | Yes      | URL to POST transcripts to (receives JSON, returns JSON)                                       |
-| `WEBHOOK_PAYLOAD`    | Yes      | JSON template for the POST body. `$transcript` is replaced with the JSON-escaped transcript and `$device` with the JSON-escaped name of the device that heard it. |
+| `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Required at startup when any backend has `tools` enabled. |
 | `DEVICE_HOST`        | No       | Comma-separated list of Voice PE hostnames or IPs, for example `voice-kitchen.local,192.168.1.20`. If not set, the server discovers devices via mDNS. See [Multiple devices](#multiple-devices). |
 | `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs (HTTP Basic Auth).                           |
-| `STT_LANGUAGE`       | No       | STT language code, used by both providers. Defaults to `en`.                                   |
-| `TTS_SPEED`          | No       | TTS playback speed for both providers. Defaults to `1.0`. ElevenLabs accepts `0.7` to `1.2`, Soniox `0.7` to `1.3`. The server does not check the range: with an out-of-range value, every reply fails and the device plays the error tone. |
+| `STT_LANGUAGE`       | No       | STT and TTS language code. Defaults to `en`.                                                   |
+| `TTS_SPEED`          | No       | TTS playback speed. Defaults to `1.0`; Soniox accepts `0.7` to `1.3`. The server does not check the range: with an out-of-range value, every reply fails and the device plays the error tone. |
 
-You can use a `.envrc` file with [direnv](https://direnv.net/) to set these
-automatically.
+*Outside recording mode.
+
+Backend API keys are named in the backends file with `api_key_env`; set those
+variables as well. You can use a `.envrc` file with
+[direnv](https://direnv.net/) to set these automatically.
 
 ### Multiple devices
 
 The server connects to every device it knows about at the same time, and each
 device runs its own pipeline: a wake word on one device does not affect the
 others, and a device that goes offline is reconnected without interrupting
-them. Shortcuts, settings and the webhook are shared by all devices.
+them. Each device uses the backend mapped to its ESPHome name in the backends
+file and keeps its own conversation history. Shortcuts and settings are shared
+by all devices.
 
 There are two ways to tell the server which devices to use:
 
@@ -80,44 +81,108 @@ Each device is known by its ESPHome name, the `name` in the device's ESPHome
 configuration. Two connected devices must not share a name: the server refuses
 the connection of the second one and retries later.
 
-### Speech providers
+### Soniox
 
-STT and TTS are selected independently, so you can mix providers. Both default
-to ElevenLabs, which keeps an existing setup working without any new variables.
-If either provider is Soniox, `SONIOX_API_KEY` is required; if either provider
-is ElevenLabs, `ELEVENLABS_API_KEY` is still required. An unknown provider or
+Soniox is used for both speech-to-text and text-to-speech. `SONIOX_API_KEY` is
+required outside recording mode. `SONIOX_REGION` must match the region that the
+Soniox project owning the key was created in, because Soniox keys are scoped to
+one cluster. An EU project key only works with `SONIOX_REGION=eu`. An unknown
 region stops the server at startup.
 
-`SONIOX_REGION` must match the region that the Soniox project owning the key was
-created in, because Soniox keys are scoped to one cluster. An EU project key
-only works with `SONIOX_REGION=eu`.
+The `stt_language` setting (from `STT_LANGUAGE` or the settings file) is also
+used as the TTS language, so replies are spoken in the same language that is
+transcribed.
 
-With `TTS_PROVIDER=soniox`, the `stt_language` setting (from `STT_LANGUAGE` or
-the settings file) is also used as the TTS language, so replies are spoken in
-the same language that is transcribed.
+The Soniox realtime STT config includes a fixed home-automation context with
+the domain, rooms, device terms and a description of the voice commands. It
+lives in `sonioxHomeContext` in `main.go` and must stay in sync with the home
+tool definitions.
 
-To run both providers on Soniox:
+### Chat backends
 
-```bash
-docker run --network host \
-  -e STT_PROVIDER=soniox \
-  -e TTS_PROVIDER=soniox \
-  -e SONIOX_API_KEY \
-  -e SONIOX_REGION=eu \
-  -e WEBHOOK_URL \
-  -e WEBHOOK_PAYLOAD \
-  -e API_PASSWORD \
-  ghcr.io/skorokithakis/havpe-server
+Outside recording mode, `-backends` must point to a JSON file describing the
+chat backends. See [backends.example.json](backends.example.json) for a
+ready-to-edit example: Gemini through Google's OpenAI-compatible endpoint as
+the default with tools enabled, and a Stavrobot placeholder backend mapped to
+the device `kitchen`. Every backend's `api_key_env` variable must be set at
+startup, so delete the placeholder backend and device entry if you do not use
+them.
+
+```json
+{
+  "default": "gemini",
+  "devices": {
+    "kitchen": "stavrobot"
+  },
+  "backends": {
+    "gemini": {
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemini-3.8-flash",
+      "system_prompt": "You are a home voice assistant. Reply very briefly in plain text without markdown, and answer in the user's language.",
+      "tools": true
+    },
+    "stavrobot": {
+      "base_url": "https://chat.example.com/v1",
+      "api_key_env": "STAVROBOT_API_KEY",
+      "model": "stavrobot",
+      "tools": false
+    }
+  }
+}
 ```
+
+- `default` is required and names the backend used by devices not listed in
+  `devices`.
+- `devices` is optional and maps an ESPHome device name to a backend name.
+- `backends` maps each backend name to its config. `base_url`, `api_key_env`
+  and `model` are required; `system_prompt` and `tools` are optional.
+- Requests are POSTed to `{base_url}/chat/completions` (a trailing slash on
+  `base_url` is fine) with `Authorization: Bearer <key>`. The key is read at
+  startup from the environment variable named by `api_key_env`. The server
+  fails at startup if the file is missing or invalid, a required field is
+  missing, or a referenced key variable is empty.
+
+Each device keeps its own conversation history. A request sends the system
+prompt (if set), the history, and the new user message; the assistant reply is
+appended. Tool calls and results are kept in the history too. History is kept
+only while a question reply continues the conversation, and is cleared whenever
+a run ends without continuing or the device disconnects. Provider-specific
+tool-call fields such as Gemini thought signatures are preserved when the
+assistant message is sent back.
+
+### Home tools
+
+When a backend has `"tools": true`, the server offers five function tools:
+
+| Tool                     | Arguments                                                                                     | brain2 command                    |
+|--------------------------|-----------------------------------------------------------------------------------------------|-----------------------------------|
+| `set_lights`             | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`, `all`; `state`: `on`, `off`   | `{room} lights {state}`           |
+| `set_light_brightness`   | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`; `percent`: integer 0 to 100   | `{room} lights brightness {percent}` |
+| `set_device`             | `device`: `livingroom lamp`, `livingroom tv`, `bedroom projector`, `christmas tree`, `vacuum`; `state`: `on`, `off` | `{device} {state}` |
+| `set_automation`         | `state`: `on`, `off`                                                                          | `auto {state}`                    |
+| `open_building_door`     | none                                                                                          | `building door open`              |
+
+A tool call POSTs the command to `HOME_COMMAND_URL` as the query parameter
+`command` (query-escaped), with an empty body. Gweet is one-way: a 2xx response
+only means the command was sent, not that it has run. Tool results tell the
+model exactly that, and report `failed` with a reason otherwise. Invalid tool
+arguments are also returned as failed results so the model can recover.
+
+The tool names, allowed values and command strings are fixed in code and must
+match brain2's gweet `@action` regexes; keep them in sync with the Soniox
+context. The server stops a request after a small fixed limit of model calls in
+one tool loop and plays the error sound instead of looping forever.
 
 
 ## Shortcuts
 
 Shortcuts are an ordered list of regex/URL pairs that are checked against each
-transcript before it is sent to the webhook. The first matching regex wins: the
-server POSTs an empty body to the associated URL, plays the confirmation tone on
-a 200 response, or plays the error sound on any other outcome. If no shortcut
-matches, the transcript falls through to the normal webhook flow.
+transcript before it is sent to the chat backend. The first matching regex
+wins: the server POSTs an empty body to the associated URL, plays the
+confirmation tone on a 200 response, or plays the error sound on any other
+outcome. If no shortcut matches, the transcript falls through to the chat
+backend.
 
 The shortcuts file is a JSON array of `["regex", "url"]` pairs:
 
@@ -149,11 +214,11 @@ Changes are persisted to the shortcuts file immediately after each write.
 
 ## Voice commands
 
-These commands are handled by the server itself, before shortcuts and the webhook.
-They change the volume of the device they were spoken to, and the device plays the
-confirmation tone once the command is carried out, or the error sound when the
-device has no media player, when it has not reported its volume yet (only for
-the step commands), or when the level is above 100.
+These commands are handled by the server itself, before shortcuts and the chat
+backend. They change the volume of the device they were spoken to, and the
+device plays the confirmation tone once the command is carried out, or the
+error sound when the device has no media player, when it has not reported its
+volume yet (only for the step commands), or when the level is above 100.
 
 | Command | Effect |
 |---------|--------|
@@ -189,25 +254,27 @@ curl -u :yourpassword -X PUT -H 'Content-Type: application/json' \
 
 Changes are persisted to the settings file immediately after each write.
 
-For Docker, mount the settings file for persistence:
+For Docker, mount the settings and backends files for persistence:
 
 ```bash
 docker run --network host \
-  -e ELEVENLABS_API_KEY \
-  -e WEBHOOK_URL \
-  -e WEBHOOK_PAYLOAD \
+  -e SONIOX_API_KEY \
+  -e GEMINI_API_KEY \
+  -e HOME_COMMAND_URL \
   -e API_PASSWORD \
   -v ./settings.json:/app/settings.json \
+  -v ./backends.json:/app/backends.json:ro \
   ghcr.io/skorokithakis/havpe-server \
-  -settings /app/settings.json
+  -settings /app/settings.json \
+  -backends /app/backends.json
 ```
 
 
 ## Recording mode
 
 Recording mode captures raw audio from the device and saves it as WAV files
-for later use (e.g. as training data). In this mode the speech provider and
-webhook environment variables are not required.
+for later use (e.g. as training data). In this mode the Soniox and chat
+backend configuration are not required.
 
 ```bash
 docker run --network host \
@@ -247,26 +314,35 @@ keep around each segment (default: 200ms).
 
 ### Docker
 
+Copy `backends.example.json` to `backends.json`, delete the placeholder
+Stavrobot backend and device entry if you do not use them, and set the
+`api_key_env` variable for every backend you keep. With Gemini as the default
+with tools enabled:
+
 ```bash
 docker run --network host \
-  -e ELEVENLABS_API_KEY \
-  -e WEBHOOK_URL \
-  -e WEBHOOK_PAYLOAD \
+  -e SONIOX_API_KEY \
+  -e GEMINI_API_KEY \
+  -e HOME_COMMAND_URL \
   -e API_PASSWORD \
-  ghcr.io/skorokithakis/havpe-server
+  -v ./backends.json:/app/backends.json:ro \
+  ghcr.io/skorokithakis/havpe-server \
+  -backends /app/backends.json
 ```
 
-To use shortcuts, mount a file for persistence:
+To use shortcuts, mount a file for persistence as well:
 
 ```bash
 docker run --network host \
-  -e ELEVENLABS_API_KEY \
-  -e WEBHOOK_URL \
-  -e WEBHOOK_PAYLOAD \
+  -e SONIOX_API_KEY \
+  -e GEMINI_API_KEY \
+  -e HOME_COMMAND_URL \
   -e API_PASSWORD \
   -v ./shortcuts.json:/app/shortcuts.json \
+  -v ./backends.json:/app/backends.json:ro \
   ghcr.io/skorokithakis/havpe-server \
-  -shortcuts /app/shortcuts.json
+  -shortcuts /app/shortcuts.json \
+  -backends /app/backends.json
 ```
 
 `--network host` is required so that mDNS discovery works and so the devices
@@ -280,18 +356,22 @@ the hostnames or IPs of your devices, comma separated:
 ### Docker Compose
 
 The repository includes a `docker-compose.yml` that builds the image from the
-checkout and keeps the shortcuts and settings files in a `config` volume. It
-passes the variables above through from the environment, so set them in your
-shell or in a `.env` file next to it, then run:
+checkout, keeps the shortcuts and settings files in a `config` volume, and
+mounts `./backends.json` read-only over `/config/backends.json`. Copy
+`backends.example.json` to `backends.json`, delete the placeholder Stavrobot
+backend and device entry if you do not use them, and set every remaining
+backend's `api_key_env` variable plus the other variables above in your shell
+or in a `.env` file next to it, then run:
 
 ```bash
+cp backends.example.json backends.json
 docker compose up -d --build
 ```
 
 ### From source
 
 ```bash
-go build -o havpe-server . && ./havpe-server [-shortcuts shortcuts.json]
+go build -o havpe-server . && ./havpe-server -shortcuts shortcuts.json -backends backends.json
 ```
 
 You need Go 1.25+ and must download `silero_vad.onnx` (the
@@ -305,8 +385,7 @@ The server will:
 3. Subscribe to voice assistant events and handle the full pipeline.
 
 Say the wake word, and the server will capture your speech, transcribe it,
-send it to the webhook, and play the response back through the device you
-spoke to.
+get a reply, and play the response back through the device you spoke to.
 
 
 ## Running tests
@@ -316,39 +395,9 @@ go test ./...
 ```
 
 
-## Webhook protocol
+## Replies and follow-ups
 
-The server POSTs the body defined by `WEBHOOK_PAYLOAD` to `WEBHOOK_URL`. Before
-sending, the literal string `$transcript` in the template is replaced with the
-actual transcript, JSON-escaped so that embedded quotes, backslashes, newlines,
-and other control characters do not break the JSON structure. The literal string
-`$device` is replaced the same way with the name of the device that heard the
-transcript, so one webhook can tell which device a request came from. Every
-occurrence of each placeholder is replaced. A template without `$device` works
-as before.
-
-For example, with the default template:
-
-```
-WEBHOOK_PAYLOAD='{"message": "$transcript", "source": "havpe", "sender": "stavros"}'
-```
-
-a transcript of `Hello, world!` produces:
-
-```json
-{"message": "Hello, world!", "source": "havpe", "sender": "stavros"}
-```
-
-The webhook should return JSON with a `response` field:
-
-```json
-{"response": "The text to speak back."}
-```
-
-If the response is empty or missing, the server plays the confirmation tone
-instead of TTS audio.
-
-When there is a response, the server streams the synthesized audio to the
+When there is a reply, the server streams the synthesized audio to the
 device from `http://<server>:8085/tts/<device-name>.mp3`, one URL per device
 that holds that device's latest reply.
 
@@ -357,6 +406,7 @@ playing it, without waiting for the wake word. The server checks whether the
 reply ends with a question mark (`?`, `？` or `;`, the last of which covers
 Greek text), ignoring trailing whitespace, quotes and brackets, and tells the
 device to keep the conversation going. The answer is handled like any other
-utterance. Replies that are not questions, questions whose audio could not be
-synthesized, shortcut matches, empty replies and errors always end the
-conversation.
+utterance and is added to the device's conversation history. Replies that are
+not questions, questions whose audio could not be synthesized, shortcut
+matches, empty replies and errors always end the conversation and clear the
+history.

@@ -5,18 +5,18 @@ services:
     # HTTP server on port 8085.
     network_mode: host
     restart: unless-stopped
-    command: ["-shortcuts", "/config/shortcuts.json", "-settings", "/config/settings.json"]
+    command: ["-shortcuts", "/config/shortcuts.json", "-settings", "/config/settings.json", "-backends", "/config/backends.json"]
     volumes:
       - config:/config
+      - ./backends.json:/config/backends.json:ro
     environment:
       - TZ
-      - STT_PROVIDER
-      - TTS_PROVIDER
       - SONIOX_API_KEY
       - SONIOX_REGION
-      - ELEVENLABS_API_KEY
-      - WEBHOOK_URL
-      - WEBHOOK_PAYLOAD
+      - SONIOX_VOICE
+      - HOME_COMMAND_URL
+      - GEMINI_API_KEY
+      - STAVROBOT_API_KEY
       - DEVICE_HOST
       - API_PASSWORD
 
