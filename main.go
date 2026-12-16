@@ -69,6 +69,14 @@ const pingInterval = 20 * time.Second
 // with "stt-no-text-recognized" rather than making the user wait for the full capture window.
 const preSpeechTimeout = 3 * time.Second
 
+// noAudioTimeout is how long a pipeline run may wait for its first audio chunk before the
+// turn is ended. Without this check, a device that starts a turn but never streams audio
+// leaves the pipeline active and the device listening forever. The check runs on incoming
+// messages rather than on a timer, so it fires on the next message after the timeout: the
+// device answers our 20 s ping, which puts the actual detection between roughly 8 and 28 s
+// after the turn started. That imprecision is accepted in exchange for not adding a timer.
+const noAudioTimeout = 8 * time.Second
+
 // audioCaptureWindow is the hard maximum duration for audio collection. VAD-based
 // end-of-speech detection will normally finalize the pipeline sooner, but this cap
 // prevents infinite recording in noisy environments where silence never arrives. It was
@@ -1526,6 +1534,26 @@ func main() {
 	select {}
 }
 
+// endTurnIfNoAudio ends a pipeline run that has been active for longer than noAudioTimeout
+// without receiving any audio. It is checked before each message is dispatched so a first
+// audio chunk arriving after the timeout is seen as audio for an inactive pipeline and
+// ignored. Recording mode uses the same vadStartSent flag, so it is covered as well.
+func endTurnIfNoAudio(writer io.Writer, pipeline *pipelineState) error {
+	if !pipeline.active || pipeline.vadStartSent || !pipeline.firstAudioTime.IsZero() {
+		return nil
+	}
+	elapsed := time.Since(pipeline.startTime)
+	if elapsed <= noAudioTimeout {
+		return nil
+	}
+	log.Printf("no audio received in %v after starting pipeline, ending turn", elapsed)
+	closeSTTWorker(pipeline)
+	*pipeline = pipelineState{}
+	// RUN_END alone returns the device to idle, as for a run that heard no speech, so the
+	// user gets no error announcement for a failure they can do nothing about.
+	return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+}
+
 // handleConnection performs the ESPHome handshake and then runs the main read loop until
 // the connection ends. It returns nil on a clean disconnect (DisconnectRequest) and a
 // non-nil error on any failure (dial error, handshake failure, read timeout, etc.).
@@ -1718,6 +1746,15 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 				log.Printf("read frame: %v", err)
 			}
 			return err
+		}
+
+		// A VoiceAssistantRequest replaces or cancels the run itself, so the check is
+		// skipped for it: sending RUN_END for the stale run just before a new start=true
+		// would reach the device after its new request and stop the new run.
+		if messageType != messageTypeVoiceAssistantRequest {
+			if err := endTurnIfNoAudio(lw, &pipeline); err != nil {
+				return err
+			}
 		}
 
 		switch messageType {
@@ -2612,7 +2649,7 @@ var replyAndListenToolDefinition = chatToolDefinition{
 	Type: "function",
 	Function: chatToolFunction{
 		Name:        "reply_and_listen",
-		Description: "Call this instead of a plain reply when you ask the user something and want to hear the answer without the wake word. The text is what is spoken to the user.",
+		Description: "Speak the text, then listen for the user's answer without the wake word. Call this whenever your reply asks the user something or expects an answer. If you reply with plain text instead, the device stops listening and the user must say the wake word again.",
 		Parameters: chatToolParameters{
 			Type: "object",
 			Properties: map[string]chatToolProperty{

@@ -217,6 +217,69 @@ func TestHandleVoiceAssistantAudio_preSpeechTimeoutKeepsHistory(t *testing.T) {
 	}
 }
 
+// TestEndTurnIfNoAudio_endsIdleTurnAfterTimeout verifies that a run which never receives
+// audio is ended with RUN_END once noAudioTimeout has passed, that its pipeline state is
+// reset, and that a late first audio chunk afterwards is ignored as inactive audio.
+func TestEndTurnIfNoAudio_endsIdleTurnAfterTimeout(t *testing.T) {
+	var written bytes.Buffer
+	pipeline := &pipelineState{
+		active:            true,
+		startTime:         time.Now().Add(-(noAudioTimeout + time.Millisecond)),
+		transcriptChannel: make(chan string, 1),
+	}
+
+	if err := endTurnIfNoAudio(&written, pipeline); err != nil {
+		t.Fatalf("endTurnIfNoAudio: %v", err)
+	}
+	if pipeline.active || pipeline.vadStartSent || pipeline.transcriptChannel != nil {
+		t.Errorf("pipeline should be reset after the no-audio timeout, got %+v", pipeline)
+	}
+	events := sentEvents(t, &written)
+	if len(events) != 1 || events[0].GetEventType() != api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END {
+		t.Fatalf("expected only RUN_END, got %v", events)
+	}
+
+	// A first audio chunk arriving after the timeout must be dropped rather than reviving
+	// the run, because the check runs before each message is dispatched.
+	if err := handleVoiceAssistantAudio(&written, marshalAudioChunk(t, []byte{0x01, 0x02}), pipeline, &connectionState{}, "", "", ""); err != nil {
+		t.Fatalf("handleVoiceAssistantAudio: %v", err)
+	}
+	if pipeline.active || pipeline.vadStartSent || len(pipeline.audioBuffer) != 0 {
+		t.Error("late audio chunk should be ignored after the no-audio timeout")
+	}
+}
+
+// TestEndTurnIfNoAudio_waitsForTimeoutAndAudio verifies that the check leaves the pipeline
+// alone before noAudioTimeout has passed and once any audio has arrived, including in
+// recording mode where firstAudioTime is never set and only vadStartSent marks audio.
+func TestEndTurnIfNoAudio_waitsForTimeoutAndAudio(t *testing.T) {
+	var written bytes.Buffer
+
+	pending := &pipelineState{active: true, startTime: time.Now()}
+	if err := endTurnIfNoAudio(&written, pending); err != nil {
+		t.Fatalf("endTurnIfNoAudio: %v", err)
+	}
+	if !pending.active {
+		t.Error("pipeline should stay active before noAudioTimeout has passed")
+	}
+
+	recording := &pipelineState{
+		active:       true,
+		startTime:    time.Now().Add(-(noAudioTimeout + time.Millisecond)),
+		vadStartSent: true,
+	}
+	if err := endTurnIfNoAudio(&written, recording); err != nil {
+		t.Fatalf("endTurnIfNoAudio: %v", err)
+	}
+	if !recording.active {
+		t.Error("pipeline should stay active once audio has arrived")
+	}
+
+	if events := sentEvents(t, &written); len(events) != 0 {
+		t.Errorf("no events should be sent, got %v", events)
+	}
+}
+
 // makeZeroFrame returns a slice of n zero bytes, representing silence in 16-bit LE PCM.
 func makeZeroFrame(n int) []byte {
 	return make([]byte, n)
