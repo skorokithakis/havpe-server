@@ -397,6 +397,7 @@ type chatMessage struct {
 // backendConfig is one backend entry as written in the -backends file.
 type backendConfig struct {
 	BaseURL      string `json:"base_url"`
+	APIKey       string `json:"api_key"`
 	APIKeyEnv    string `json:"api_key_env"`
 	Model        string `json:"model"`
 	SystemPrompt string `json:"system_prompt"`
@@ -462,9 +463,11 @@ func (config *backendsConfig) usesTools() bool {
 	return false
 }
 
-// loadBackends reads and validates the -backends file and resolves each backend's API key
-// from the environment variable named by api_key_env. Any error stops startup because a
-// misconfigured backend would otherwise only fail when the first utterance reaches it.
+// loadBackends reads and validates the -backends file and resolves each backend's API key,
+// either written in the file as api_key or read from the environment variable named by
+// api_key_env. Exactly one of the two must be set, so it is never ambiguous which key a
+// backend uses. Any error stops startup because a misconfigured backend would otherwise
+// only fail when the first utterance reaches it.
 func loadBackends(path string) (*backendsConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -486,15 +489,18 @@ func loadBackends(path string) (*backendsConfig, error) {
 		if backend.BaseURL == "" {
 			return nil, fmt.Errorf("backend %q: base_url is required", name)
 		}
-		if backend.APIKeyEnv == "" {
-			return nil, fmt.Errorf("backend %q: api_key_env is required", name)
+		if (backend.APIKey == "") == (backend.APIKeyEnv == "") {
+			return nil, fmt.Errorf("backend %q: set exactly one of api_key and api_key_env", name)
 		}
 		if backend.Model == "" {
 			return nil, fmt.Errorf("backend %q: model is required", name)
 		}
-		apiKey := os.Getenv(backend.APIKeyEnv)
-		if apiKey == "" {
-			return nil, fmt.Errorf("backend %q: environment variable %s is empty", name, backend.APIKeyEnv)
+		apiKey := backend.APIKey
+		if backend.APIKeyEnv != "" {
+			apiKey = os.Getenv(backend.APIKeyEnv)
+			if apiKey == "" {
+				return nil, fmt.Errorf("backend %q: environment variable %s is empty", name, backend.APIKeyEnv)
+			}
 		}
 		resolved[name] = &chatBackend{
 			Name:         name,

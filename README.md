@@ -52,9 +52,9 @@ lines. Then re-flash the firmware to the device.
 
 *Outside recording mode.
 
-Backend API keys are named in the backends file with `api_key_env`; set those
-variables as well. You can use a `.envrc` file with
-[direnv](https://direnv.net/) to set these automatically.
+Backend API keys are either written in the backends file (`api_key`) or named
+there with `api_key_env`; set any variables named that way as well. You can use
+a `.envrc` file with [direnv](https://direnv.net/) to set these automatically.
 
 ### Multiple devices
 
@@ -102,10 +102,9 @@ tool definitions.
 
 Outside recording mode, `-backends` must point to a JSON file describing the
 chat backends. See [backends.example.json](backends.example.json) for a
-ready-to-edit example: OpenAI as
-the default with tools enabled, and a Stavrobot placeholder backend mapped to
-the device `kitchen`. Every backend's `api_key_env` variable must be set at
-startup, so delete the placeholder backend and device entry if you do not use
+ready-to-edit example: OpenAI as the default with tools enabled, and a
+Stavrobot placeholder backend mapped to the device `kitchen`. Every backend's
+key must be set at startup, so delete the placeholder backend and device entry if you do not use
 them.
 
 ```json
@@ -138,13 +137,16 @@ them.
   The name is the `name` in the device's ESPHome configuration. The server logs
   it for each device when it connects, in a line like
   `HelloResponse: server_info="..." name="kitchen" api_version=1.10`.
-- `backends` maps each backend name to its config. `base_url`, `api_key_env`
-  and `model` are required; `system_prompt` and `tools` are optional.
+- `backends` maps each backend name to its config. `base_url` and `model` are
+  required, plus exactly one of `api_key` (the key itself) and `api_key_env`
+  (the name of an environment variable that holds the key). `system_prompt`
+  and `tools` are optional. Prefer `api_key_env` if the file may be shared or
+  committed.
 - Requests are POSTed to `{base_url}/chat/completions` (a trailing slash on
-  `base_url` is fine) with `Authorization: Bearer <key>`. The key is read at
-  startup from the environment variable named by `api_key_env`. The server
-  fails at startup if the file is missing or invalid, a required field is
-  missing, or a referenced key variable is empty.
+  `base_url` is fine) with `Authorization: Bearer <key>`. The server fails at
+  startup if the file is missing or invalid, a required field is missing, both
+  or neither of `api_key` and `api_key_env` are set, or a referenced key
+  variable is empty.
 
 Each device keeps its own conversation history. A request sends the system
 prompt (if set), the history, and the new user message; the assistant reply is
