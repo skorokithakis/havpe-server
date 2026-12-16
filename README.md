@@ -359,16 +359,18 @@ the hostnames or IPs of your devices, comma separated:
 ### Docker Compose
 
 The repository includes a `docker-compose.yml` that builds the image from the
-checkout, keeps the shortcuts and settings files in a `config` volume, and
-mounts `./backends.json` read-only over `/config/backends.json`. Copy
-`backends.example.json` to `backends.json`, delete the placeholder Stavrobot
-backend and device entry if you do not use them, and set every remaining
-backend's `api_key_env` variable plus the other variables above in your shell
-or in a `.env` file next to it, then run:
+checkout and keeps the shortcuts, settings and backends files in a `config`
+volume mounted at `/config`. Copy `backends.example.json` to `backends.json`,
+delete the placeholder Stavrobot backend and device entry if you do not use
+them, and set every remaining backend's `api_key_env` variable plus the other
+variables above in your shell or in a `.env` file next to it. Then copy the
+file into the volume and start the server:
 
 ```bash
 cp backends.example.json backends.json
-docker compose up -d --build
+docker compose create --build
+docker compose cp backends.json main:/config/backends.json
+docker compose up -d
 ```
 
 ### From source

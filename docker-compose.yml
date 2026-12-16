@@ -8,7 +8,6 @@ services:
     command: ["-shortcuts", "/config/shortcuts.json", "-settings", "/config/settings.json", "-backends", "/config/backends.json"]
     volumes:
       - config:/config
-      - ./backends.json:/config/backends.json:ro
     environment:
       - TZ
       - SONIOX_API_KEY
