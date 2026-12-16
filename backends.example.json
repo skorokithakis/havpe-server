@@ -1,13 +1,13 @@
 {
-  "default": "gemini",
+  "default": "openai",
   "devices": {
     "kitchen": "stavrobot"
   },
   "backends": {
-    "gemini": {
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-      "api_key_env": "GEMINI_API_KEY",
-      "model": "gemini-3.8-flash",
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-6-luna",
       "system_prompt": "You are a home voice assistant. Reply very briefly in plain text without markdown, and answer in the user's language.",
       "tools": true
     },

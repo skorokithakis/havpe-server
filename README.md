@@ -12,7 +12,7 @@ tools), and plays back the reply with Soniox TTS.
 
 - Docker
 - A Soniox API key
-- An API key for the chat backend, for example Gemini
+- An API key for the chat backend, for example OpenAI
 - One or more Voice PE devices on the same network, reachable on port 6053
 
 
@@ -102,7 +102,7 @@ tool definitions.
 
 Outside recording mode, `-backends` must point to a JSON file describing the
 chat backends. See [backends.example.json](backends.example.json) for a
-ready-to-edit example: Gemini through Google's OpenAI-compatible endpoint as
+ready-to-edit example: OpenAI as
 the default with tools enabled, and a Stavrobot placeholder backend mapped to
 the device `kitchen`. Every backend's `api_key_env` variable must be set at
 startup, so delete the placeholder backend and device entry if you do not use
@@ -110,15 +110,15 @@ them.
 
 ```json
 {
-  "default": "gemini",
+  "default": "openai",
   "devices": {
     "kitchen": "stavrobot"
   },
   "backends": {
-    "gemini": {
-      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
-      "api_key_env": "GEMINI_API_KEY",
-      "model": "gemini-3.8-flash",
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-6-luna",
       "system_prompt": "You are a home voice assistant. Reply very briefly in plain text without markdown, and answer in the user's language.",
       "tools": true
     },
@@ -135,6 +135,9 @@ them.
 - `default` is required and names the backend used by devices not listed in
   `devices`.
 - `devices` is optional and maps an ESPHome device name to a backend name.
+  The name is the `name` in the device's ESPHome configuration. The server logs
+  it for each device when it connects, in a line like
+  `HelloResponse: server_info="..." name="kitchen" api_version=1.10`.
 - `backends` maps each backend name to its config. `base_url`, `api_key_env`
   and `model` are required; `system_prompt` and `tools` are optional.
 - Requests are POSTed to `{base_url}/chat/completions` (a trailing slash on
@@ -148,7 +151,7 @@ prompt (if set), the history, and the new user message; the assistant reply is
 appended. Tool calls and results are kept in the history too. History is kept
 only while a question reply continues the conversation, and is cleared whenever
 a run ends without continuing or the device disconnects. Provider-specific
-tool-call fields such as Gemini thought signatures are preserved when the
+fields (`extra_content`, where Gemini 3 and 4 put their thought signatures) are preserved when the
 assistant message is sent back.
 
 ### Home tools
@@ -259,7 +262,7 @@ For Docker, mount the settings and backends files for persistence:
 ```bash
 docker run --network host \
   -e SONIOX_API_KEY \
-  -e GEMINI_API_KEY \
+  -e OPENAI_API_KEY \
   -e HOME_COMMAND_URL \
   -e API_PASSWORD \
   -v ./settings.json:/app/settings.json \
@@ -316,13 +319,13 @@ keep around each segment (default: 200ms).
 
 Copy `backends.example.json` to `backends.json`, delete the placeholder
 Stavrobot backend and device entry if you do not use them, and set the
-`api_key_env` variable for every backend you keep. With Gemini as the default
+`api_key_env` variable for every backend you keep. With OpenAI as the default
 with tools enabled:
 
 ```bash
 docker run --network host \
   -e SONIOX_API_KEY \
-  -e GEMINI_API_KEY \
+  -e OPENAI_API_KEY \
   -e HOME_COMMAND_URL \
   -e API_PASSWORD \
   -v ./backends.json:/app/backends.json:ro \
@@ -335,7 +338,7 @@ To use shortcuts, mount a file for persistence as well:
 ```bash
 docker run --network host \
   -e SONIOX_API_KEY \
-  -e GEMINI_API_KEY \
+  -e OPENAI_API_KEY \
   -e HOME_COMMAND_URL \
   -e API_PASSWORD \
   -v ./shortcuts.json:/app/shortcuts.json \

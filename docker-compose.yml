@@ -15,7 +15,7 @@ services:
       - SONIOX_REGION
       - SONIOX_VOICE
       - HOME_COMMAND_URL
-      - GEMINI_API_KEY
+      - OPENAI_API_KEY
       - STAVROBOT_API_KEY
       - DEVICE_HOST
       - API_PASSWORD
