@@ -72,7 +72,8 @@ func spokenReply(t *testing.T, written *bytes.Buffer) string {
 
 // TestRunPipelineResponse_followUpDecision verifies that tools backends continue only
 // via a reply call with wait_for_answer true, while tools=false backends keep the
-// ends-with-'?' rule. It also verifies that tools backends send tool_choice required.
+// ends-with-'?' rule. It also verifies that no request sends tool_choice, which Anthropic models
+// with extended thinking reject when it forces a tool call.
 func TestRunPipelineResponse_followUpDecision(t *testing.T) {
 	setupReplyTTS(t)
 
@@ -180,8 +181,8 @@ func TestRunPipelineResponse_followUpDecision(t *testing.T) {
 			}
 			chatRequest := <-requests
 			if test.tools {
-				if chatRequest.ToolChoice == nil || *chatRequest.ToolChoice != "required" {
-					t.Errorf("tool_choice: got %v, want required", chatRequest.ToolChoice)
+				if chatRequest.ToolChoice != nil {
+					t.Errorf("tool_choice: got %v, want none", *chatRequest.ToolChoice)
 				}
 				if len(chatRequest.Tools) != len(enabledToolDefinitions()) {
 					t.Errorf("tools offered: got %d, want %d", len(chatRequest.Tools), len(enabledToolDefinitions()))

@@ -3040,18 +3040,20 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 // callChatCompletion makes one non-streaming chat completion request and returns the
 // assistant message, including any tool calls.
 func callChatCompletion(ctx context.Context, backend *chatBackend, messages []chatMessage) (chatMessage, error) {
+	// tool_choice is deliberately not sent. Forcing a tool call with "required" made
+	// Anthropic models with extended thinking reject every request with a 400, as they
+	// only accept "auto" or "none". A model that answers in plain text instead of
+	// calling reply is spoken and ends the conversation.
 	payload := struct {
-		Model      string               `json:"model"`
-		Messages   []chatMessage        `json:"messages"`
-		Tools      []chatToolDefinition `json:"tools,omitempty"`
-		ToolChoice string               `json:"tool_choice,omitempty"`
+		Model    string               `json:"model"`
+		Messages []chatMessage        `json:"messages"`
+		Tools    []chatToolDefinition `json:"tools,omitempty"`
 	}{
 		Model:    backend.Model,
 		Messages: messages,
 	}
 	if backend.Tools {
 		payload.Tools = enabledToolDefinitions()
-		payload.ToolChoice = "required"
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {

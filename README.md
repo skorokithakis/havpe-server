@@ -162,10 +162,10 @@ preserved when the assistant message is sent back.
 When a backend has `"tools": true`, it also gets `reply(text, wait_for_answer)`,
 which ends the turn: `text` is spoken and `wait_for_answer` says whether to keep
 listening for the answer without another wake word. Set `wait_for_answer` to
-`true` when the reply asks the user something or expects an answer. These
-requests send `tool_choice: "required"` so the model calls a tool on every turn.
-If a backend ignores `tool_choice: "required"` and returns plain text, the
-server speaks that text and ends the conversation. Use this instead of the
+`true` when the reply asks the user something or expects an answer. The server
+does not send `tool_choice`, because Anthropic models with extended thinking
+reject a forced tool call. If the model returns plain text instead of calling
+`reply`, the server speaks that text and ends the conversation. Use this instead of the
 question-mark follow-up rule, which applies only to backends with `tools`
 disabled.
 
