@@ -3888,9 +3888,9 @@ const (
 	volumeCommandSet
 )
 
-// volumeStep is how far "volume up" and "volume down" move the volume, on the device's
-// 0.0 to 1.0 scale.
-const volumeStep = 0.1
+// volumeStep is how far "volume up" and "volume down" move the volume: one eleventh of
+// the device's 0.0 to 1.0 scale, matching the 0 to 11 spoken scale.
+const volumeStep = 1.0 / 11
 
 var volumeCommandPatterns = []struct {
 	pattern *regexp.Regexp
@@ -3898,20 +3898,27 @@ var volumeCommandPatterns = []struct {
 }{
 	{regexp.MustCompile(`^(?:volume up|louder)$`), volumeCommandUp},
 	{regexp.MustCompile(`^(?:volume down|quieter|softer)$`), volumeCommandDown},
-	// A trailing "%" never reaches the pattern, because stripping trailing punctuation
-	// removes it before matching.
-	{regexp.MustCompile(`^(?:set (?:the )?volume to|volume) (\d+)(?: percent)?$`), volumeCommandSet},
+	{regexp.MustCompile(`^(?:set (?:the )?volume to|volume) (\d+)$`), volumeCommandSet},
 }
 
 // parseVolumeCommand finds the volume command in a transcript, if there is one. The
 // transcript is compared as a whole, in lower case, without surrounding whitespace or
 // trailing punctuation, so "Volume up." is the same command as "volume up". It returns
 // the command and, for a set command, the level asked for on the device's 0.0 to 1.0
-// scale. The level can be above 1.0: a number above 100 is still a command, just one
-// that cannot be carried out.
+// scale. The spoken number is on a 0 to 11 scale, so the level is the number divided by
+// 11. The level can be above 1.0: a number above 11 is still a command, just one that
+// cannot be carried out. Percentages are not volume commands, so "volume 5%" and
+// "volume 5 percent" return volumeCommandNone and fall through to shortcuts and the
+// chat backend.
 func parseVolumeCommand(transcript string) (volumeCommand, float32) {
-	normalised := strings.TrimRightFunc(strings.ToLower(strings.TrimSpace(transcript)), unicode.IsPunct)
-	// Whitespace before stripped punctuation is left behind by it ("50 %" becomes
+	lowered := strings.ToLower(strings.TrimSpace(transcript))
+	// "%" is punctuation, so stripping trailing punctuation below would turn "volume 5%"
+	// into "volume 5" and accept a percentage; refuse it before that happens.
+	if strings.Contains(lowered, "%") {
+		return volumeCommandNone, 0
+	}
+	normalised := strings.TrimRightFunc(lowered, unicode.IsPunct)
+	// Whitespace before stripped punctuation is left behind by it ("50 ." becomes
 	// "50 "), and it would stop the pattern from matching.
 	normalised = strings.TrimRightFunc(normalised, unicode.IsSpace)
 	for _, candidate := range volumeCommandPatterns {
@@ -3924,7 +3931,7 @@ func parseVolumeCommand(transcript string) (volumeCommand, float32) {
 			// they spell out, and a number too large to represent comes back as infinity,
 			// which is a level above 1 like any other.
 			level, _ := strconv.ParseFloat(matches[1], 64)
-			return volumeCommandSet, float32(level / 100)
+			return volumeCommandSet, float32(level / 11)
 		}
 		return candidate.command, 0
 	}
@@ -3956,8 +3963,8 @@ func applyVolumeCommand(writer io.Writer, connection *connectionState, command v
 	case volumeCommandSet:
 		if level > 1 {
 			// %g rather than %f: an absurd number of digits parses to infinity.
-			log.Printf("volume command refused: level %g is above 1", level)
-			return sendPipelineError(writer, "The volume cannot be above 100", errorURL)
+			log.Printf("volume command refused: level %g is above 1, which is volume 11", level)
+			return sendPipelineError(writer, "The volume cannot be above 11", errorURL)
 		}
 	}
 

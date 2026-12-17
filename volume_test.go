@@ -29,20 +29,26 @@ func TestParseVolumeCommand(t *testing.T) {
 		{"volume down", volumeCommandDown, 0},
 		{"quieter", volumeCommandDown, 0},
 		{"softer.", volumeCommandDown, 0},
-		{"volume 50", volumeCommandSet, 0.5},
-		{"set volume to 50", volumeCommandSet, 0.5},
-		{"set the volume to 50", volumeCommandSet, 0.5},
-		{"set volume to 50 percent", volumeCommandSet, 0.5},
-		{"set volume to 50%", volumeCommandSet, 0.5},
-		{"volume 50 %", volumeCommandSet, 0.5},
+		{"volume 5", volumeCommandSet, float32(float64(5) / 11)},
+		{"set volume to 7", volumeCommandSet, float32(float64(7) / 11)},
+		{"set the volume to 11", volumeCommandSet, 1},
 		{"Volume 0!", volumeCommandSet, 0},
-		{"volume 100.", volumeCommandSet, 1},
-		{"volume 007", volumeCommandSet, 0.07},
-		{"set volume to 050", volumeCommandSet, 0.5},
-		{"set volume to 0000000000000000000000000000000000000000050", volumeCommandSet, 0.5},
-		// Above 100 is a command that cannot be carried out, so it must still parse.
-		{"set volume to 140", volumeCommandSet, 1.4},
+		{"volume 1.", volumeCommandSet, float32(float64(1) / 11)},
+		{"volume 005", volumeCommandSet, float32(float64(5) / 11)},
+		{"set volume to 005", volumeCommandSet, float32(float64(5) / 11)},
+		{"set volume to 000000000000000000000000000000000000000005", volumeCommandSet, float32(float64(5) / 11)},
+		// Above 11 is a command that cannot be carried out, so it must still parse.
+		{"set volume to 12", volumeCommandSet, float32(float64(12) / 11)},
 		{"set volume to 99999999999999999999999999999999999999999999", volumeCommandSet, float32(math.Inf(1))},
+		// Percentages are not volume commands: they fall through to shortcuts and the
+		// chat backend.
+		{"volume 5%", volumeCommandNone, 0},
+		{"volume 5 %", volumeCommandNone, 0},
+		{"volume 5%.", volumeCommandNone, 0},
+		{"volume 5 percent", volumeCommandNone, 0},
+		{"set volume to 50 percent", volumeCommandNone, 0},
+		{"set volume to 50%", volumeCommandNone, 0},
+		{"set the volume to 50 %", volumeCommandNone, 0},
 		{"mute", volumeCommandNone, 0},
 		{"unmute", volumeCommandNone, 0},
 
@@ -149,6 +155,7 @@ func runVolumeCommand(t *testing.T, connection *connectionState, transcript stri
 // previous command set before the device has reported anything.
 func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 	const playerKey = 77
+	const testStep float32 = 1.0 / 11
 
 	tests := []struct {
 		name       string
@@ -159,9 +166,9 @@ func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 	}{
 		{"device without media player", &connectionState{}, "volume up", 0, true},
 		{"volume not known yet", &connectionState{mediaPlayerKey: playerKey}, "volume up", 0, true},
-		{"level above 100", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "set volume to 140", 0, true},
-		{"set level", &connectionState{mediaPlayerKey: playerKey}, "volume 30", 0.3, false},
-		{"step up", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "volume up", 0.6, false},
+		{"level above 11", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "set volume to 12", 0, true},
+		{"set level", &connectionState{mediaPlayerKey: playerKey}, "volume 3", float32(float64(3) / 11), false},
+		{"step up", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.5}, "volume up", float32(0.5) + testStep, false},
 		{"step down at the bottom", &connectionState{mediaPlayerKey: playerKey, mediaPlayerVolumeKnown: true, mediaPlayerVolume: 0.05}, "quieter", 0, false},
 	}
 	for _, test := range tests {
@@ -196,8 +203,8 @@ func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 		transcript string
 		want       float32
 	}{
-		{float32(0.33), "volume up", float32(0.33) + 0.1},
-		{float32(0.33), "volume down", float32(0.33) - 0.1},
+		{float32(0.33), "volume up", float32(0.33) + testStep},
+		{float32(0.33), "volume down", float32(0.33) - testStep},
 		{float32(0.95), "volume up", 1},
 	} {
 		t.Run(fmt.Sprintf("step from %v", test.start), func(t *testing.T) {
@@ -214,11 +221,11 @@ func TestRunPipelineResponse_volumeCommands(t *testing.T) {
 		first := runVolumeCommand(t, connection, "volume up")
 		second := runVolumeCommand(t, connection, "volume up")
 		// Expected values are computed the way the server computes them, steps added to
-		// the stored float without rounding: the second one is not exactly 0.7.
-		secondLevel := float32(float32(0.5)+volumeStep) + volumeStep
-		if first.mediaPlayerCommand.GetVolume() != float32(0.5)+volumeStep || second.mediaPlayerCommand.GetVolume() != secondLevel {
+		// the stored float without rounding: the second one is not exactly 15/22.
+		secondLevel := float32(float32(0.5)+testStep) + testStep
+		if first.mediaPlayerCommand.GetVolume() != float32(0.5)+testStep || second.mediaPlayerCommand.GetVolume() != secondLevel {
 			t.Errorf("two steps up from 0.5 set %v then %v, want %v then %v",
-				first.mediaPlayerCommand.GetVolume(), second.mediaPlayerCommand.GetVolume(), float32(0.5)+volumeStep, secondLevel)
+				first.mediaPlayerCommand.GetVolume(), second.mediaPlayerCommand.GetVolume(), float32(0.5)+testStep, secondLevel)
 		}
 	})
 }
