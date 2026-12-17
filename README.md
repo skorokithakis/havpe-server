@@ -159,10 +159,15 @@ preserved when the assistant message is sent back.
 
 ### Home tools
 
-When a backend has `"tools": true`, it also gets `reply_and_listen(text)`, which
-asks the user a question, speaks `text`, and keeps listening for the answer
-without another wake word. Use it instead of the question-mark follow-up rule,
-which applies only to backends with `tools` disabled.
+When a backend has `"tools": true`, it also gets `reply(text, wait_for_answer)`,
+which ends the turn: `text` is spoken and `wait_for_answer` says whether to keep
+listening for the answer without another wake word. Set `wait_for_answer` to
+`true` when the reply asks the user something or expects an answer. These
+requests send `tool_choice: "required"` so the model calls a tool on every turn.
+If a backend ignores `tool_choice: "required"` and returns plain text, the
+server speaks that text and ends the conversation. Use this instead of the
+question-mark follow-up rule, which applies only to backends with `tools`
+disabled.
 
 The five home function tools are:
 
@@ -436,8 +441,9 @@ device from `http://<server>:8085/tts/<device-name>.mp3`, one URL per device
 that holds that device's latest reply.
 
 For backends with `tools` enabled, the model indicates a follow-up by calling
-`reply_and_listen(text)`; the device then listens for an answer right after
-playing the spoken text, without waiting for the wake word. For backends with
+`reply(text, wait_for_answer)` with `wait_for_answer` set to `true`; the device
+then listens for an answer right after playing the spoken text, without waiting
+for the wake word. For backends with
 `tools` disabled, the server instead checks whether the reply ends with a
 question mark (`?`, `？` or `;`, the last of which covers Greek text), ignoring
 trailing whitespace, quotes and brackets. The answer is handled like any other

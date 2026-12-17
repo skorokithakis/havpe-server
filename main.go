@@ -2643,19 +2643,20 @@ var homeToolDefinitions = []chatToolDefinition{
 	},
 }
 
-// replyAndListenToolDefinition asks the model to end its turn while asking the user
-// something, so the device can keep listening for the answer without another wake word.
-var replyAndListenToolDefinition = chatToolDefinition{
+// replyToolDefinition asks the model to end its turn with its spoken reply and state
+// whether the device should keep listening for an answer without another wake word.
+var replyToolDefinition = chatToolDefinition{
 	Type: "function",
 	Function: chatToolFunction{
-		Name:        "reply_and_listen",
-		Description: "Speak the text, then listen for the user's answer without the wake word. Call this whenever your reply asks the user something or expects an answer. If you reply with plain text instead, the device stops listening and the user must say the wake word again.",
+		Name:        "reply",
+		Description: "Speak the text to the user and end the turn. Set wait_for_answer to true when the reply asks the user something or expects an answer.",
 		Parameters: chatToolParameters{
 			Type: "object",
 			Properties: map[string]chatToolProperty{
-				"text": {Type: "string", Description: "The text to speak to the user."},
+				"text":            {Type: "string", Description: "The text to speak to the user."},
+				"wait_for_answer": {Type: "boolean", Description: "Whether to listen for the user's answer without the wake word."},
 			},
-			Required: []string{"text"},
+			Required: []string{"text", "wait_for_answer"},
 		},
 	},
 }
@@ -2727,12 +2728,12 @@ var shortcutToolDefinitions = []chatToolDefinition{
 }
 
 // enabledToolDefinitions returns the tool definitions currently offered to backends
-// with tools enabled. reply_and_listen is always offered; shortcut tools are included
-// only when -shortcuts is set.
+// with tools enabled. reply is always offered; shortcut tools are included only when
+// -shortcuts is set.
 func enabledToolDefinitions() []chatToolDefinition {
 	definitions := make([]chatToolDefinition, 0, len(homeToolDefinitions)+1+len(shortcutToolDefinitions))
 	definitions = append(definitions, homeToolDefinitions...)
-	definitions = append(definitions, replyAndListenToolDefinition)
+	definitions = append(definitions, replyToolDefinition)
 	if shortcutsFilePath != "" {
 		definitions = append(definitions, shortcutToolDefinitions...)
 	}
@@ -2828,25 +2829,31 @@ const chatReplyTimeout = 45 * time.Second
 // letting a new conversation start clean without an explicit reset.
 const conversationHistoryTimeout = 5 * time.Minute
 
-// replyAndListenText extracts the spoken text from a reply_and_listen tool call.
-func replyAndListenText(toolCall chatToolCall) (string, error) {
+// replyArguments extracts the spoken text and listen decision from a reply tool call.
+// wait_for_answer decodes into a pointer so an omitted argument is detected instead of
+// defaulting to false.
+func replyArguments(toolCall chatToolCall) (string, bool, error) {
 	var arguments struct {
-		Text string `json:"text"`
+		Text          string `json:"text"`
+		WaitForAnswer *bool  `json:"wait_for_answer"`
 	}
 	if err := decodeToolArguments(toolCall.Function.Arguments, &arguments); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if strings.TrimSpace(arguments.Text) == "" {
-		return "", fmt.Errorf("text is required")
+		return "", false, fmt.Errorf("text is required")
 	}
-	return arguments.Text, nil
+	if arguments.WaitForAnswer == nil {
+		return "", false, fmt.Errorf("wait_for_answer is required")
+	}
+	return arguments.Text, *arguments.WaitForAnswer, nil
 }
 
 // requestReply sends the device's conversation history plus transcript to its chat
 // backend and returns the assistant's reply text, whether it asked to listen for a
 // follow-up, and any error. When the backend has tools enabled and the assistant calls
 // them, each call is carried out and its result sent back to the model until it produces
-// a final text reply or a valid reply_and_listen. The whole turn, including tool calls
+// a final text reply or a valid reply tool call. The whole turn, including tool calls
 // and tool results, is added to the history only once the backend answers successfully.
 func (connection *connectionState) requestReply(transcript string) (string, bool, error) {
 	backend := connection.backend
@@ -2894,35 +2901,37 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 
 		replyCallCount := 0
 		for _, toolCall := range assistantMessage.ToolCalls {
-			if toolCall.Function.Name == "reply_and_listen" {
+			if toolCall.Function.Name == "reply" {
 				replyCallCount++
 			}
 		}
-		listenText := ""
-		listenFailure := ""
+		replyText := ""
+		waitForAnswer := false
+		replyFailure := ""
 		switch {
 		case replyCallCount > 1:
-			listenFailure = "more than one reply_and_listen call in one response"
+			replyFailure = "more than one reply call in one response"
 		case replyCallCount == 1:
 			for _, toolCall := range assistantMessage.ToolCalls {
-				if toolCall.Function.Name != "reply_and_listen" {
+				if toolCall.Function.Name != "reply" {
 					continue
 				}
-				text, err := replyAndListenText(toolCall)
+				text, wait, err := replyArguments(toolCall)
 				if err != nil {
-					listenFailure = err.Error()
+					replyFailure = err.Error()
 				} else {
-					listenText = text
+					replyText = text
+					waitForAnswer = wait
 				}
 				break
 			}
 		}
-		listenValid := replyCallCount == 1 && listenFailure == ""
+		replyValid := replyCallCount == 1 && replyFailure == ""
 
 		// Do not execute tool calls from the last allowed model call unless they finish
-		// the request via reply_and_listen: the request has no room for another model
-		// call, so otherwise it ends in an error sound and must not have side effects.
-		if !listenValid && callIndex == maxChatModelCalls {
+		// the request via reply: the request has no room for another model call, so
+		// otherwise it ends in an error sound and must not have side effects.
+		if !replyValid && callIndex == maxChatModelCalls {
 			break
 		}
 
@@ -2936,11 +2945,11 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 		turnMessages = append(turnMessages, assistantMessage)
 		for _, toolCall := range assistantMessage.ToolCalls {
 			var toolResult string
-			if toolCall.Function.Name == "reply_and_listen" {
-				if listenValid {
-					toolResult = "listening"
+			if toolCall.Function.Name == "reply" {
+				if replyValid {
+					toolResult = "replied"
 				} else {
-					toolResult = "failed: " + listenFailure
+					toolResult = "failed: " + replyFailure
 				}
 			} else {
 				toolResult = executeToolCall(ctx, toolCall)
@@ -2953,11 +2962,11 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 			messages = append(messages, toolMessage)
 			turnMessages = append(turnMessages, toolMessage)
 		}
-		if listenValid {
-			log.Printf("chat response: device=%q backend=%s model=%s reply_and_listen=%q",
-				connection.deviceName, backend.Name, backend.Model, listenText)
+		if replyValid {
+			log.Printf("chat response: device=%q backend=%s model=%s reply=%q wait_for_answer=%t",
+				connection.deviceName, backend.Name, backend.Model, replyText, waitForAnswer)
 			connection.appendHistory(turnMessages)
-			return listenText, true, nil
+			return replyText, waitForAnswer, nil
 		}
 	}
 
@@ -2968,15 +2977,17 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 // assistant message, including any tool calls.
 func callChatCompletion(ctx context.Context, backend *chatBackend, messages []chatMessage) (chatMessage, error) {
 	payload := struct {
-		Model    string               `json:"model"`
-		Messages []chatMessage        `json:"messages"`
-		Tools    []chatToolDefinition `json:"tools,omitempty"`
+		Model      string               `json:"model"`
+		Messages   []chatMessage        `json:"messages"`
+		Tools      []chatToolDefinition `json:"tools,omitempty"`
+		ToolChoice string               `json:"tool_choice,omitempty"`
 	}{
 		Model:    backend.Model,
 		Messages: messages,
 	}
 	if backend.Tools {
 		payload.Tools = enabledToolDefinitions()
+		payload.ToolChoice = "required"
 	}
 	payloadBytes, err := json.Marshal(payload)
 	if err != nil {
