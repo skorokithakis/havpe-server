@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -284,6 +285,8 @@ func TestShortcutTools_validationAndCustomGuards(t *testing.T) {
 		{"alternation outside anchors", "create_shortcut", `{"regex":"^movie|time$","command":"livingroom lights off"}`},
 		{"escaped end anchor", "create_shortcut", `{"regex":"^movie\\$","command":"livingroom lights off"}`},
 		{"invalid command", "create_shortcut", `{"regex":"^movie time\\W*$","command":"kitchen lights blink"}`},
+		{"missing numeric group", "create_shortcut", `{"regex":"^office (\\d+)\\W*$","command":"office lights brightness ${2}"}`},
+		{"missing named group", "create_shortcut", `{"regex":"^office (?P<percent>\\d+)\\W*$","command":"office lights brightness ${level}"}`},
 		{"invalid regex", "create_shortcut", `{"regex":"^movie [\\W*$","command":"livingroom lights off"}`},
 		{"update custom shortcut", "update_shortcut", `{"index":0,"regex":"^new\\W*$","command":"kitchen lights on"}`},
 		{"delete custom shortcut", "delete_shortcut", `{"index":0}`},
@@ -335,6 +338,383 @@ func TestShortcutTools_validationAndCustomGuards(t *testing.T) {
 	}
 	if len(entries) != 1 || !entries[0].Custom {
 		t.Errorf("list after delete: got %+v", entries)
+	}
+}
+
+// TestShortcutTools_acceptPlaceholderTemplates verifies that create_shortcut accepts
+// numeric and named placeholders that exist in the regex, without a full home command
+// check at creation, and that list_shortcuts shows the template unchanged.
+func TestShortcutTools_acceptPlaceholderTemplates(t *testing.T) {
+	originalURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalURL })
+	homeCommandURL = "http://home.example/secret-token"
+	setupShortcutsFile(t, "[]\n")
+
+	numericResult := executeToolCall(context.Background(), shortcutToolCall("create_shortcut",
+		`{"regex":"^office (\\d+) percent\\W*$","command":"office lights brightness ${1}"}`))
+	if strings.HasPrefix(numericResult, "failed:") {
+		t.Fatalf("numeric placeholder rejected: %s", numericResult)
+	}
+	namedResult := executeToolCall(context.Background(), shortcutToolCall("create_shortcut",
+		`{"regex":"^office (?P<percent>\\d+) percent\\W*$","command":"office lights brightness ${percent}"}`))
+	if strings.HasPrefix(namedResult, "failed:") {
+		t.Fatalf("named placeholder rejected: %s", namedResult)
+	}
+
+	listResult := executeToolCall(context.Background(), shortcutToolCall("list_shortcuts", `{}`))
+	var entries []shortcutToolEntry
+	if err := json.Unmarshal([]byte(listResult), &entries); err != nil {
+		t.Fatalf("parse list_shortcuts result %q: %v", listResult, err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("list_shortcuts returned %d entries, want 2: %s", len(entries), listResult)
+	}
+	if entries[0].Command == nil || *entries[0].Command != "office lights brightness ${1}" {
+		t.Errorf("numeric template entry: got %+v", entries[0])
+	}
+	if entries[1].Command == nil || *entries[1].Command != "office lights brightness ${percent}" {
+		t.Errorf("named template entry: got %+v", entries[1])
+	}
+}
+
+// TestTryShortcut_expandsQueryPlaceholders verifies capture expansion in query values,
+// including URL re-encoding, named groups, $$ escapes, leaving the path untouched, and
+// preserving every field whose value does not change byte-for-byte.
+func TestTryShortcut_expandsQueryPlaceholders(t *testing.T) {
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+	originalLogWriter := log.Writer()
+	var logBuffer bytes.Buffer
+	log.SetOutput(&logBuffer)
+	t.Cleanup(func() { log.SetOutput(originalLogWriter) })
+
+	type shortcutRequest struct {
+		path     string
+		rawQuery string
+		query    url.Values
+	}
+	requests := make(chan shortcutRequest, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- shortcutRequest{
+			path:     request.URL.Path,
+			rawQuery: request.URL.RawQuery,
+			query:    request.URL.Query(),
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name         string
+		pattern      string
+		transcript   string
+		path         string
+		rawQuery     string
+		wantPath     string
+		wantRawQuery string
+		wantQuery    url.Values
+	}{
+		{
+			name:         "capture with escaping and literal dollar",
+			pattern:      `^say (.+)$`,
+			transcript:   "say 100% & more",
+			path:         "/hook",
+			rawQuery:     "text=%24%7B1%7D&fixed=a%24%24b&literal=%24%24",
+			wantPath:     "/hook",
+			wantRawQuery: "text=100%25+%26+more&fixed=a%24b&literal=%24",
+			wantQuery: url.Values{
+				"text":    {"100% & more"},
+				"fixed":   {"a$b"},
+				"literal": {"$"},
+			},
+		},
+		{
+			name:         "named groups",
+			pattern:      `^toggle (?P<device>\w+)\W*$`,
+			transcript:   "toggle kettle.",
+			path:         "/hook",
+			rawQuery:     "device=%24%7Bdevice%7D&again=%24device&literal=%24%24",
+			wantPath:     "/hook",
+			wantRawQuery: "device=kettle&again=kettle&literal=%24",
+			wantQuery: url.Values{
+				"device":  {"kettle"},
+				"again":   {"kettle"},
+				"literal": {"$"},
+			},
+		},
+		{
+			name:         "braced placeholder before text",
+			pattern:      `^level (\d+)$`,
+			transcript:   "level 5",
+			path:         "/hook",
+			rawQuery:     "suffix=%24%7B1%7D0",
+			wantPath:     "/hook",
+			wantRawQuery: "suffix=50",
+			wantQuery: url.Values{
+				"suffix": {"50"},
+			},
+		},
+		{
+			name:         "path is not expanded",
+			pattern:      `^open (\w+)$`,
+			transcript:   "open door",
+			path:         "/hook/$1",
+			rawQuery:     "value=%241",
+			wantPath:     "/hook/$1",
+			wantRawQuery: "value=door",
+			wantQuery: url.Values{
+				"value": {"door"},
+			},
+		},
+		{
+			name:         "unchanged fields are preserved byte-for-byte",
+			pattern:      `^say (\w+)$`,
+			transcript:   "say hey",
+			path:         "/hook",
+			rawQuery:     "keep=hello+world&flag&bad=%ZZ&value=%24%7B1%7D&plain=abc",
+			wantPath:     "/hook",
+			wantRawQuery: "keep=hello+world&flag&bad=%ZZ&value=hey&plain=abc",
+			wantQuery: url.Values{
+				"keep":  {"hello world"},
+				"value": {"hey"},
+				"plain": {"abc"},
+			},
+		},
+		{
+			name:         "URL without placeholders is posted exactly as stored",
+			pattern:      `^legacy$`,
+			transcript:   "legacy",
+			path:         "/hook",
+			rawQuery:     "z=1&bare&spaced=hello+world&encoded=%7E&empty=",
+			wantPath:     "/hook",
+			wantRawQuery: "z=1&bare&spaced=hello+world&encoded=%7E&empty=",
+			wantQuery: url.Values{
+				"z":       {"1"},
+				"spaced":  {"hello world"},
+				"encoded": {"~"},
+				"empty":   {""},
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			compiled, cleaned, err := compileShortcutPattern(test.pattern)
+			if err != nil {
+				t.Fatalf("compileShortcutPattern: %v", err)
+			}
+			shortcuts = []shortcut{{
+				Pattern:    compiled,
+				rawPattern: cleaned,
+				URL:        server.URL + test.path + "?" + test.rawQuery,
+			}}
+			matched, err := tryShortcut(test.transcript)
+			if !matched || err != nil {
+				t.Fatalf("tryShortcut: got matched=%t err=%v, want matched with no error", matched, err)
+			}
+			var got shortcutRequest
+			select {
+			case got = <-requests:
+			default:
+				t.Fatal("shortcut did not POST")
+			}
+			if got.path != test.wantPath {
+				t.Errorf("path: got %q, want %q", got.path, test.wantPath)
+			}
+			if got.rawQuery != test.wantRawQuery {
+				t.Errorf("raw query: got %q, want %q", got.rawQuery, test.wantRawQuery)
+			}
+			for key, wantValues := range test.wantQuery {
+				gotValues := got.query[key]
+				if len(gotValues) != len(wantValues) {
+					t.Errorf("query %q: got %q, want %q", key, gotValues, wantValues)
+					continue
+				}
+				for index := range wantValues {
+					if gotValues[index] != wantValues[index] {
+						t.Errorf("query %q[%d]: got %q, want %q", key, index, gotValues[index], wantValues[index])
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestTryShortcut_homeCommandExpansionAndValidation verifies that templated home
+// commands round-trip through the stored URL, expand at match time, and that an
+// expansion which is not a valid home command is rejected without any POST.
+func TestTryShortcut_homeCommandExpansionAndValidation(t *testing.T) {
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+	originalLogWriter := log.Writer()
+	var logBuffer bytes.Buffer
+	log.SetOutput(&logBuffer)
+	t.Cleanup(func() { log.SetOutput(originalLogWriter) })
+
+	var hits atomic.Int32
+	commands := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		commands <- request.URL.Query().Get("command")
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token"
+
+	template := "office lights brightness ${1}"
+	homeURL, err := buildHomeCommandURL(template)
+	if err != nil {
+		t.Fatalf("buildHomeCommandURL: %v", err)
+	}
+	if command, ok := homeShortcutCommand(homeURL); !ok || command != template {
+		t.Fatalf("templated home URL did not round-trip: got (%q, %t), want %q", command, ok, template)
+	}
+	compiled, cleaned, err := compileShortcutPattern(`^office (\d+) percent\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: homeURL}}
+
+	matched, err := tryShortcut("office 50 percent.")
+	if !matched || err != nil {
+		t.Fatalf("tryShortcut: got matched=%t err=%v, want matched with no error", matched, err)
+	}
+	if got := <-commands; got != "office lights brightness 50" {
+		t.Errorf("expanded home command: got %q, want %q", got, "office lights brightness 50")
+	}
+	if !strings.Contains(logBuffer.String(), "office lights brightness 50") {
+		t.Errorf("log should mention the expanded home command: %s", logBuffer.String())
+	}
+	if strings.Contains(logBuffer.String(), "${1}") {
+		t.Errorf("log should not show the command template: %s", logBuffer.String())
+	}
+
+	hitsBefore := hits.Load()
+	logBuffer.Reset()
+	matched, err = tryShortcut("office 999 percent.")
+	if !matched || err == nil {
+		t.Fatalf("invalid expanded command: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	if hits.Load() != hitsBefore {
+		t.Errorf("invalid expanded command was POSTed: hits went from %d to %d", hitsBefore, hits.Load())
+	}
+	for _, text := range []string{err.Error(), logBuffer.String()} {
+		for _, secret := range []string{homeCommandURL, "secret-token", "office lights brightness 999"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("invalid expanded command leaked %q: %s", secret, text)
+			}
+		}
+	}
+}
+
+// TestTryShortcut_homeCommandWithDollarInBaseQuery verifies that a '$' in another query
+// value of HOME_COMMAND_URL is not expanded or used to classify the shortcut, so an
+// expanded command that fails validation is still rejected without any POST.
+func TestTryShortcut_homeCommandWithDollarInBaseQuery(t *testing.T) {
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+	originalLogWriter := log.Writer()
+	var logBuffer bytes.Buffer
+	log.SetOutput(&logBuffer)
+	t.Cleanup(func() { log.SetOutput(originalLogWriter) })
+
+	var hits atomic.Int32
+	commands := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		hits.Add(1)
+		commands <- request.URL.Query().Get("command")
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token?token=abc$1"
+
+	houseURL, err := buildHomeCommandURL("office lights brightness ${1}")
+	if err != nil {
+		t.Fatalf("buildHomeCommandURL: %v", err)
+	}
+	compiled, cleaned, err := compileShortcutPattern(`^office (\d+) percent\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: houseURL}}
+
+	matched, err := tryShortcut("office 50 percent.")
+	if !matched || err != nil {
+		t.Fatalf("tryShortcut: got matched=%t err=%v, want matched with no error", matched, err)
+	}
+	if got := <-commands; got != "office lights brightness 50" {
+		t.Errorf("expanded home command: got %q, want %q", got, "office lights brightness 50")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("valid expansion hits: got %d, want 1", hits.Load())
+	}
+
+	logBuffer.Reset()
+	matched, err = tryShortcut("office 999 percent.")
+	if !matched || err == nil {
+		t.Fatalf("invalid expanded command: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("invalid expanded command was POSTed: hits went from 1 to %d", hits.Load())
+	}
+	for _, text := range []string{err.Error(), logBuffer.String()} {
+		for _, secret := range []string{homeCommandURL, "secret-token", "office lights brightness 999"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("invalid expanded command leaked %q: %s", secret, text)
+			}
+		}
+	}
+}
+
+// TestTryShortcut_customURLBecomingHomeURLIsValidated verifies that a custom shortcut
+// whose URL only becomes a home URL after expansion still has its command validated,
+// and that an invalid command is rejected without any POST.
+func TestTryShortcut_customURLBecomingHomeURLIsValidated(t *testing.T) {
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+	originalLogWriter := log.Writer()
+	var logBuffer bytes.Buffer
+	log.SetOutput(&logBuffer)
+	t.Cleanup(func() { log.SetOutput(originalLogWriter) })
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token?token=abc"
+
+	compiled, cleaned, err := compileShortcutPattern(`^run (\w+)$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	shortcuts = []shortcut{{
+		Pattern:    compiled,
+		rawPattern: cleaned,
+		URL:        server.URL + "/secret-token?token=%241&command=office+lights+brightness+999",
+	}}
+
+	matched, err := tryShortcut("run abc")
+	if !matched || err == nil {
+		t.Fatalf("tryShortcut: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("invalid expanded home command was POSTed: hits=%d", hits.Load())
+	}
+	for _, text := range []string{err.Error(), logBuffer.String()} {
+		for _, secret := range []string{homeCommandURL, "secret-token", "office lights brightness 999"} {
+			if strings.Contains(text, secret) {
+				t.Errorf("invalid expanded home command leaked %q: %s", secret, text)
+			}
+		}
 	}
 }
 

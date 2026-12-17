@@ -22,6 +22,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"havpe-server/api"
 
@@ -988,25 +989,88 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// expandCustomShortcutURL expands regexp capture placeholders in the query parameter
+// values of shortcutURL. Only a field whose expanded value differs is rewritten; every
+// other raw field is kept byte-for-byte, so field order, encoding, and bare flags are
+// preserved and a URL with no placeholders is returned exactly as stored. Path, host,
+// and parameter names are never touched, and a field that cannot be decoded is left as
+// is while other fields are still expanded.
+func expandCustomShortcutURL(pattern *regexp.Regexp, transcript string, match []int, shortcutURL string) string {
+	beforeFragment, fragment, hasFragment := strings.Cut(shortcutURL, "#")
+	base, rawQuery, hasQuery := strings.Cut(beforeFragment, "?")
+	if !hasQuery {
+		return shortcutURL
+	}
+	fields := strings.Split(rawQuery, "&")
+	changed := false
+	for index, field := range fields {
+		key, rawValue, hasValue := strings.Cut(field, "=")
+		if !hasValue {
+			continue
+		}
+		value, err := url.QueryUnescape(rawValue)
+		if err != nil {
+			continue
+		}
+		expandedValue := string(pattern.ExpandString(nil, value, transcript, match))
+		if expandedValue == value {
+			continue
+		}
+		fields[index] = key + "=" + url.QueryEscape(expandedValue)
+		changed = true
+	}
+	if !changed {
+		return shortcutURL
+	}
+	query := strings.Join(fields, "&")
+	if hasFragment {
+		return base + "?" + query + "#" + fragment
+	}
+	return base + "?" + query
+}
+
 // tryShortcut checks the transcript against the loaded shortcuts under a read lock.
-// The first matching shortcut wins: it POSTs an empty body to the shortcut's URL.
-// Returns (true, nil) on a 200 response, (true, err) on a non-200 or network error,
-// and (false, nil) when no shortcut matches. Shortcut URLs are secret, so only the
-// regex and, for home shortcuts, the command are logged or returned.
+// The first matching shortcut wins and POSTs an empty body. Home shortcuts are
+// recognised from the stored URL before expansion: only the command is expanded,
+// validated with validateHomeCommand, and turned back into a request URL, so an
+// unvalidated home command is never POSTed. Custom shortcut query values are expanded
+// at match time. Returns (true, nil) on a 200 response, (true, err) on an invalid
+// expanded home command, a non-200 response, or a network error, and (false, nil) when
+// no shortcut matches. Shortcut URLs are secret, so only the regex and, for home
+// shortcuts, the validated command are logged or returned.
 func tryShortcut(transcript string) (bool, error) {
 	shortcutsMutex.RLock()
 	defer shortcutsMutex.RUnlock()
 
 	for _, shortcut := range shortcuts {
-		if !shortcut.Pattern.MatchString(transcript) {
+		match := shortcut.Pattern.FindStringSubmatchIndex(transcript)
+		if match == nil {
 			continue
 		}
-		if command, ok := homeShortcutCommand(shortcut.URL); ok {
-			log.Printf("shortcut matched %q -> home command %q", shortcut.Pattern, command)
+		var requestURL string
+		if commandTemplate, ok := homeShortcutCommand(shortcut.URL); ok {
+			expandedCommand := string(shortcut.Pattern.ExpandString(nil, commandTemplate, transcript, match))
+			if err := validateHomeCommand(expandedCommand); err != nil {
+				log.Printf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
+				return true, fmt.Errorf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
+			}
+			log.Printf("shortcut matched %q -> home command %q", shortcut.Pattern, expandedCommand)
+			builtURL, err := buildHomeCommandURL(expandedCommand)
+			if err != nil {
+				return true, fmt.Errorf("shortcut %q: %w", shortcut.Pattern, err)
+			}
+			requestURL = builtURL
 		} else {
 			log.Printf("shortcut matched %q -> custom shortcut", shortcut.Pattern)
+			requestURL = expandCustomShortcutURL(shortcut.Pattern, transcript, match, shortcut.URL)
+			if command, ok := homeShortcutCommand(requestURL); ok {
+				if err := validateHomeCommand(command); err != nil {
+					log.Printf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
+					return true, fmt.Errorf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
+				}
+			}
 		}
-		response, err := shortcutClient.Post(shortcut.URL, "", nil)
+		response, err := shortcutClient.Post(requestURL, "", nil)
 		if err != nil {
 			log.Printf("shortcut %q POST failed: request failed (%T)", shortcut.Pattern, err)
 			return true, fmt.Errorf("shortcut %q POST failed: request failed", shortcut.Pattern)
@@ -2684,12 +2748,12 @@ var shortcutToolDefinitions = []chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "create_shortcut",
-			Description: "Create a shortcut that runs a home command when the whole transcript matches. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command must be one of the commands the home tools can produce.",
+			Description: "Create a shortcut that runs a home command when the whole transcript matches. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one of the commands the home tools can produce; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated when the shortcut matches.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
 					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
-					"command": {Type: "string", Description: "A command the home tools can produce, for example kitchen lights off."},
+					"command": {Type: "string", Description: "A command the home tools can produce, or a template using captures, for example kitchen lights off or office lights brightness ${1}."},
 				},
 				Required: []string{"regex", "command"},
 			},
@@ -2699,13 +2763,13 @@ var shortcutToolDefinitions = []chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "update_shortcut",
-			Description: "Replace an existing home shortcut. Use an index from list_shortcuts. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command must be one of the commands the home tools can produce. Custom shortcuts cannot be updated.",
+			Description: "Replace an existing home shortcut. Use an index from list_shortcuts. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one of the commands the home tools can produce; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated when the shortcut matches. Custom shortcuts cannot be updated.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
 					"index":   {Type: "integer", Description: "Shortcut index from list_shortcuts.", Minimum: intPointer(0)},
 					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
-					"command": {Type: "string", Description: "A command the home tools can produce, for example kitchen lights off."},
+					"command": {Type: "string", Description: "A command the home tools can produce, or a template using captures, for example kitchen lights off or office lights brightness ${1}."},
 				},
 				Required: []string{"index", "regex", "command"},
 			},
@@ -3289,6 +3353,113 @@ func validateShortcutAnchors(regex string) error {
 	return nil
 }
 
+// shortcutPlaceholder is one capture reference found in a shortcut command template.
+// number is -1 for a named placeholder and the group number otherwise.
+type shortcutPlaceholder struct {
+	name   string
+	number int
+}
+
+// extractShortcutPlaceholder parses the $name or ${name} after a $, mirroring the rules
+// regexp.Expand uses so validation accepts exactly what expansion understands.
+func extractShortcutPlaceholder(text string) (string, int, string, bool) {
+	if text == "" {
+		return "", 0, "", false
+	}
+	brace := false
+	if text[0] == '{' {
+		brace = true
+		text = text[1:]
+	}
+	end := 0
+	for index := 0; index < len(text); {
+		character, size := utf8.DecodeRuneInString(text[index:])
+		if !unicode.IsLetter(character) && !unicode.IsDigit(character) && character != '_' {
+			break
+		}
+		index += size
+		end = index
+	}
+	if end == 0 {
+		return "", 0, "", false
+	}
+	name := text[:end]
+	if brace {
+		if end >= len(text) || text[end] != '}' {
+			return "", 0, "", false
+		}
+		end++
+	}
+	number := 0
+	for index := 0; index < len(name); index++ {
+		if name[index] < '0' || '9' < name[index] || number >= 1e8 {
+			number = -1
+			break
+		}
+		number = number*10 + int(name[index]) - '0'
+	}
+	// Leading zeros are not group numbers in regexp.Expand, so validate them as names.
+	if name[0] == '0' && len(name) > 1 {
+		number = -1
+	}
+	return name, number, text[end:], true
+}
+
+// shortcutPlaceholders returns every placeholder in template. $$ escapes a literal $,
+// and malformed $ sequences are literal text, matching regexp.Expand.
+func shortcutPlaceholders(template string) []shortcutPlaceholder {
+	var placeholders []shortcutPlaceholder
+	remaining := template
+	for {
+		_, after, found := strings.Cut(remaining, "$")
+		if !found {
+			break
+		}
+		remaining = after
+		if strings.HasPrefix(remaining, "$") {
+			remaining = remaining[1:]
+			continue
+		}
+		name, number, rest, ok := extractShortcutPlaceholder(remaining)
+		if !ok {
+			continue
+		}
+		remaining = rest
+		placeholders = append(placeholders, shortcutPlaceholder{name: name, number: number})
+	}
+	return placeholders
+}
+
+// validateShortcutCommand enforces the command rules for a shortcut: a command without
+// placeholders must already be a valid home command, while a command with placeholders
+// is accepted as a template if every placeholder refers to a group the regex defines.
+// Expanded commands are checked again at match time.
+func validateShortcutCommand(pattern *regexp.Regexp, command string) error {
+	placeholders := shortcutPlaceholders(command)
+	if len(placeholders) == 0 {
+		return validateHomeCommand(command)
+	}
+	for _, placeholder := range placeholders {
+		if placeholder.number >= 0 {
+			if placeholder.number > pattern.NumSubexp() {
+				return fmt.Errorf("placeholder %q refers to a missing group", placeholder.name)
+			}
+			continue
+		}
+		found := false
+		for _, groupName := range pattern.SubexpNames() {
+			if groupName == placeholder.name {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("placeholder %q refers to a missing named group", placeholder.name)
+		}
+	}
+	return nil
+}
+
 // newHomeShortcut validates a regex and home command and builds the stored shortcut.
 func newHomeShortcut(regex string, command string) (shortcut, error) {
 	if err := validateShortcutAnchors(regex); err != nil {
@@ -3298,7 +3469,7 @@ func newHomeShortcut(regex string, command string) (shortcut, error) {
 	if err != nil {
 		return shortcut{}, fmt.Errorf("invalid regex: %w", err)
 	}
-	if err := validateHomeCommand(command); err != nil {
+	if err := validateShortcutCommand(compiled, command); err != nil {
 		return shortcut{}, err
 	}
 	shortcutURL, err := buildHomeCommandURL(command)

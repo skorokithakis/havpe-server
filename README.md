@@ -206,7 +206,20 @@ A home shortcut points at `HOME_COMMAND_URL` with a single `command` query
 parameter; the model only sees the regex and that command, never any shortcut
 URL. Regexes must start with `^` and end with `$` and match case-insensitively.
 Transcripts often end with punctuation, so allow it, for example
-`^movie time\W*$`. Commands must be ones the home tools above can produce.
+`^movie time\W*$`.
+
+Commands may use regex capture placeholders (`$1`, `${1}`, `${name}`; `$$`
+for a literal `$`) filled from the transcript when the shortcut matches. Use
+`${1}` when text follows a placeholder directly, otherwise it is read as part
+of the group name or number. For example, regex `^office (\d+) percent\W*$`
+with command `office lights brightness ${1}` sends `office lights brightness
+5` for `office 5 percent`. `list_shortcuts` shows the template as the command.
+A command without placeholders must be one of the commands the home tools can
+produce; a command with placeholders is accepted if every placeholder refers
+to a group the regex defines, and the expanded command is validated against
+the home tools when the shortcut matches. An invalid expanded command does
+not send anything and plays the error sound.
+
 Indexes come from `list_shortcuts`. Invalid regexes or commands, out-of-range
 indexes, and attempts to update or delete a custom shortcut return a `failed:`
 tool result without writing anything.
@@ -232,6 +245,36 @@ The shortcuts file is a JSON array of `["regex", "url"]` pairs:
 
 Pass the path to this file with the `-shortcuts` flag. If the file does not
 exist it is created automatically as an empty list (`[]`).
+
+### Capture placeholders
+
+For custom shortcuts, each query parameter value in the shortcut URL is
+URL-decoded, expanded as a Go `regexp.Expand` template against the transcript's
+submatches, and URL-encoded again before the POST. The path, host, and query
+parameter names are left untouched. Expansion supports `$1`, `${1}`, `${name}`
+for named groups, and `$$` for a literal `$`. Use `${1}` when text follows a
+placeholder directly: for capture `5`, `${1}0` expands to `50`, whereas `$10`
+refers to group 10. The braces stop the group name or number from being
+extended by the following characters.
+
+For example, with the shortcut
+
+```json
+["^office (\\d+) percent\\W*$", "http://homeassistant.local:8123/api/webhook/office?percent=$1"]
+```
+
+the transcript `office 50 percent` POSTs to the URL with `percent=50`. A home
+shortcut command can be templated the same way: `office lights brightness
+${1}` becomes `office lights brightness 50`. Home shortcuts expand only the
+`command` value and leave `HOME_COMMAND_URL`'s own query unchanged. Because
+the command is URL-encoded in the shortcuts file, `$` appears as `%24` there;
+decoding before expansion handles it.
+
+Expanded values are re-encoded, so captures containing spaces or query
+characters cannot inject extra parameters. Expanded home commands are
+validated with the same rules as the home tools at match time; if the
+expansion is not a valid home command, nothing is POSTed and the server plays
+the error sound.
 
 ### Shortcuts CRUD API
 
