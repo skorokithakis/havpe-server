@@ -2585,9 +2585,9 @@ type sonioxContext struct {
 var sonioxHomeContext = sonioxContext{
 	General: []sonioxContextGeneralItem{
 		{Key: "domain", Value: "home automation voice assistant"},
-		{Key: "rooms", Value: "bedroom, living room, office, hallway, kitchen"},
+		{Key: "rooms", Value: "bedroom, living room, office, hallway, kitchen, middle bathroom"},
 	},
-	Text: "Short spoken commands to a home voice assistant: turning lights on and off, dimming lights to a percentage, turning the living room lamp, the living room TV, the bedroom projector, the christmas tree and the robot vacuum on or off, turning home automation on or off, opening the building door, and changing the speaker volume. The speaker sometimes asks general questions too.",
+	Text: "Short spoken commands to a home voice assistant: turning lights on and off, dimming lights to a percentage, turning the living room lamp, the living room TV, the bedroom projector, the christmas tree and the robot vacuum on or off, turning home automation on or off in a room, opening the building door, and changing the speaker volume. The speaker sometimes asks general questions too.",
 	Terms: []string{
 		"living room lamp",
 		"bedroom projector",
@@ -2599,12 +2599,15 @@ var sonioxHomeContext = sonioxContext{
 }
 
 // Home tool enum values. Keep these and the commands in homeToolCommand in sync with
-// brain2's gweet @action regexes and with sonioxHomeContext.
+// brain2's gweet @action regexes and with sonioxHomeContext. automationRooms matches
+// brain2's auto (livingroom|office|bedroom|hallway|middlebathroom) (on|off) regex exactly:
+// all uses the bare "auto {state}" form, while a single room uses "auto {room} {state}".
 var (
-	allLightRooms = []string{"bedroom", "livingroom", "office", "hallway", "kitchen", "all"}
-	lightRooms    = []string{"bedroom", "livingroom", "office", "hallway", "kitchen"}
-	onOffStates   = []string{"on", "off"}
-	homeDevices   = []string{"livingroom lamp", "livingroom tv", "bedroom projector", "christmas tree", "vacuum"}
+	allLightRooms   = []string{"bedroom", "livingroom", "office", "hallway", "kitchen", "all"}
+	lightRooms      = []string{"bedroom", "livingroom", "office", "hallway", "kitchen"}
+	automationRooms = []string{"livingroom", "office", "bedroom", "hallway", "middlebathroom", "all"}
+	onOffStates     = []string{"on", "off"}
+	homeDevices     = []string{"livingroom lamp", "livingroom tv", "bedroom projector", "christmas tree", "vacuum"}
 )
 
 type chatToolDefinition struct {
@@ -2684,13 +2687,14 @@ var homeToolDefinitions = []chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "set_automation",
-			Description: "Turn home automation on or off.",
+			Description: "Turn home automation on or off in a room. Room all covers every room except the middle bathroom, which brain2 excludes on purpose.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
+					"room":  {Type: "string", Enum: automationRooms, Description: "The room, or all for every room except the middle bathroom."},
 					"state": {Type: "string", Enum: onOffStates, Description: "Whether to turn automation on or off."},
 				},
-				Required: []string{"state"},
+				Required: []string{"room", "state"},
 			},
 		},
 	},
@@ -3182,15 +3186,22 @@ func homeToolCommand(name string, arguments string) (string, error) {
 
 	case "set_automation":
 		var argumentsValue struct {
+			Room  string `json:"room"`
 			State string `json:"state"`
 		}
 		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
+		if err := validateEnum("room", argumentsValue.Room, automationRooms); err != nil {
+			return "", err
+		}
 		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
 			return "", err
 		}
-		return "auto " + argumentsValue.State, nil
+		if argumentsValue.Room == "all" {
+			return "auto " + argumentsValue.State, nil
+		}
+		return fmt.Sprintf("auto %s %s", argumentsValue.Room, argumentsValue.State), nil
 
 	case "open_building_door":
 		if strings.TrimSpace(arguments) != "" {
@@ -3489,8 +3500,14 @@ func parseHomeCommand(command string) (string, string, error) {
 		return string(data)
 	}
 	for _, state := range onOffStates {
-		if command == "auto "+state {
-			return "set_automation", encode(map[string]string{"state": state}), nil
+		for _, room := range automationRooms {
+			expected := "auto " + room + " " + state
+			if room == "all" {
+				expected = "auto " + state
+			}
+			if command == expected {
+				return "set_automation", encode(map[string]string{"room": room, "state": state}), nil
+			}
 		}
 		for _, room := range allLightRooms {
 			if command == room+" lights "+state {

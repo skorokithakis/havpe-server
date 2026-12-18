@@ -341,6 +341,23 @@ func TestShortcutTools_validationAndCustomGuards(t *testing.T) {
 	}
 }
 
+// TestNewHomeShortcut_automationCommands verifies that shortcuts accept the plain and
+// per-room automation command forms while rejecting rooms brain2 has no automation for.
+func TestNewHomeShortcut_automationCommands(t *testing.T) {
+	originalURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalURL })
+	homeCommandURL = "http://home.example/secret-token"
+
+	for _, command := range []string{"auto on", "auto office off"} {
+		if _, err := newHomeShortcut("^test\\W*$", command); err != nil {
+			t.Errorf("newHomeShortcut(%q): %v", command, err)
+		}
+	}
+	if _, err := newHomeShortcut("^test\\W*$", "auto kitchen off"); err == nil {
+		t.Error("newHomeShortcut accepted an automation command for the kitchen")
+	}
+}
+
 // TestShortcutTools_acceptPlaceholderTemplates verifies that create_shortcut accepts
 // numeric and named placeholders that exist in the regex, without a full home command
 // check at creation, and that list_shortcuts shows the template unchanged.

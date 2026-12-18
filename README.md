@@ -176,7 +176,7 @@ The five home function tools are:
 | `set_lights`             | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`, `all`; `state`: `on`, `off`   | `{room} lights {state}`           |
 | `set_light_brightness`   | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`; `percent`: integer 0 to 100   | `{room} lights brightness {percent}` |
 | `set_device`             | `device`: `livingroom lamp`, `livingroom tv`, `bedroom projector`, `christmas tree`, `vacuum`; `state`: `on`, `off` | `{device} {state}` |
-| `set_automation`         | `state`: `on`, `off`                                                                          | `auto {state}`                    |
+| `set_automation`         | `room`: `livingroom`, `office`, `bedroom`, `hallway`, `middlebathroom`, `all`; `state`: `on`, `off` | `all`: `auto {state}`; room: `auto {room} {state}` |
 | `open_building_door`     | none                                                                                          | `building door open`              |
 
 A tool call POSTs the command to `HOME_COMMAND_URL` as the query parameter

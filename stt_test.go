@@ -144,7 +144,7 @@ func TestSTTWorker_sonioxSendsConfigBeforeAudioThenFinalize(t *testing.T) {
 	if len(config.Context.General) != 2 || config.Context.General[0].Key != "domain" ||
 		config.Context.General[0].Value != "home automation voice assistant" ||
 		config.Context.General[1].Key != "rooms" ||
-		config.Context.General[1].Value != "bedroom, living room, office, hallway, kitchen" {
+		config.Context.General[1].Value != "bedroom, living room, office, hallway, kitchen, middle bathroom" {
 		t.Errorf("context.general: got %+v", config.Context.General)
 	}
 	if config.Context.Text == "" {

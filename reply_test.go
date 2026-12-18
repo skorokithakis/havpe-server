@@ -438,7 +438,7 @@ func TestRequestReply_lastCallReplyRunsOtherTools(t *testing.T) {
 			"type": "function",
 			"function": map[string]any{
 				"name":      "set_automation",
-				"arguments": `{"state":"on"}`,
+				"arguments": `{"room":"all","state":"on"}`,
 			},
 		}}
 		if callNumber == maxChatModelCalls {

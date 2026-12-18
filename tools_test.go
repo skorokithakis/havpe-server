@@ -29,7 +29,9 @@ func TestHomeToolCommand(t *testing.T) {
 		{name: "brightness", tool: "set_light_brightness", args: `{"room":"bedroom","percent":50}`, want: "bedroom lights brightness 50"},
 		{name: "zero brightness", tool: "set_light_brightness", args: `{"room":"office","percent":0}`, want: "office lights brightness 0"},
 		{name: "device on", tool: "set_device", args: `{"device":"livingroom lamp","state":"on"}`, want: "livingroom lamp on"},
-		{name: "automation off", tool: "set_automation", args: `{"state":"off"}`, want: "auto off"},
+		{name: "automation off", tool: "set_automation", args: `{"room":"all","state":"off"}`, want: "auto off"},
+		{name: "automation office off", tool: "set_automation", args: `{"room":"office","state":"off"}`, want: "auto office off"},
+		{name: "automation kitchen rejected", tool: "set_automation", args: `{"room":"kitchen","state":"off"}`, wantErr: true},
 		{name: "open door", tool: "open_building_door", args: `{}`, want: "building door open"},
 		{name: "open door empty args", tool: "open_building_door", args: "", want: "building door open"},
 		{name: "invalid room", tool: "set_lights", args: `{"room":"garage","state":"on"}`, wantErr: true},
@@ -58,6 +60,21 @@ func TestHomeToolCommand(t *testing.T) {
 				t.Errorf("command: got %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+// TestValidateHomeCommand_automation verifies that both automation command forms round-trip
+// through parseHomeCommand and that rooms brain2 rejects are refused by shortcut validation.
+func TestValidateHomeCommand_automation(t *testing.T) {
+	for _, command := range []string{"auto on", "auto off", "auto office off", "auto hallway on", "auto middlebathroom off"} {
+		if err := validateHomeCommand(command); err != nil {
+			t.Errorf("validateHomeCommand(%q): %v", command, err)
+		}
+	}
+	for _, command := range []string{"auto kitchen off", "auto all off", "auto on office"} {
+		if err := validateHomeCommand(command); err == nil {
+			t.Errorf("validateHomeCommand(%q): expected an error", command)
+		}
 	}
 }
 
@@ -375,7 +392,7 @@ func TestRequestReply_toolCallLimit(t *testing.T) {
 						"type": "function",
 						"function": map[string]any{
 							"name":      "set_automation",
-							"arguments": `{"state":"on"}`,
+							"arguments": `{"room":"all","state":"on"}`,
 						},
 					}},
 				},
