@@ -148,8 +148,10 @@ them.
 - `backends` maps each backend name to its config. `base_url` and `model` are
   required, plus exactly one of `api_key` (the key itself) and `api_key_env`
   (the name of an environment variable that holds the key). `system_prompt`
-  and `tools` are optional. Prefer `api_key_env` if the file may be shared or
-  committed.
+  and `tools` are optional. `voice` is optional and only allowed on backends
+  with `"live": true`, where it sets the Gemini Live voice name (for example
+  `Kore`); leave it unset to use Gemini's default voice. Prefer `api_key_env`
+  if the file may be shared or committed.
 - Requests are POSTed to `{base_url}/chat/completions` (a trailing slash on
   `base_url` is fine) with `Authorization: Bearer <key>`. The server fails at
   startup if the file is missing or invalid, a required field is missing, both
@@ -190,7 +192,8 @@ Live sessions are enabled per device by mapping the device to a backend with
       "api_key_env": "GEMINI_API_KEY",
       "model": "gemini-3.8-live",
       "system_prompt": "You are a home voice assistant. Reply very briefly, and answer in the user's language.",
-      "tools": true
+      "tools": true,
+      "voice": "Kore"
     }
   }
 }

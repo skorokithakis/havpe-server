@@ -444,6 +444,7 @@ type backendConfig struct {
 	SystemPrompt string `json:"system_prompt"`
 	Tools        bool   `json:"tools"`
 	Live         bool   `json:"live"`
+	Voice        string `json:"voice"`
 }
 
 // backendsFile is the JSON shape of the -backends file.
@@ -462,6 +463,7 @@ type chatBackend struct {
 	SystemPrompt string
 	Tools        bool
 	Live         bool
+	Voice        string
 }
 
 // backendsConfig maps devices to their resolved backends. A device without an entry uses
@@ -557,6 +559,9 @@ func loadBackends(path string) (*backendsConfig, error) {
 		} else if backend.BaseURL == "" {
 			return nil, fmt.Errorf("backend %q: base_url is required", name)
 		}
+		if backend.Voice != "" && !backend.Live {
+			return nil, fmt.Errorf("backend %q: voice is only supported on live backends", name)
+		}
 		if (backend.APIKey == "") == (backend.APIKeyEnv == "") {
 			return nil, fmt.Errorf("backend %q: set exactly one of api_key and api_key_env", name)
 		}
@@ -585,6 +590,7 @@ func loadBackends(path string) (*backendsConfig, error) {
 			SystemPrompt: backend.SystemPrompt,
 			Tools:        backend.Tools,
 			Live:         backend.Live,
+			Voice:        backend.Voice,
 		}
 	}
 

@@ -568,7 +568,20 @@ type liveSetup struct {
 }
 
 type liveGenerationConfig struct {
-	ResponseModalities []string `json:"responseModalities"`
+	ResponseModalities []string          `json:"responseModalities"`
+	SpeechConfig       *liveSpeechConfig `json:"speechConfig,omitempty"`
+}
+
+type liveSpeechConfig struct {
+	VoiceConfig *liveVoiceConfig `json:"voiceConfig,omitempty"`
+}
+
+type liveVoiceConfig struct {
+	PrebuiltVoiceConfig *livePrebuiltVoiceConfig `json:"prebuiltVoiceConfig,omitempty"`
+}
+
+type livePrebuiltVoiceConfig struct {
+	VoiceName string `json:"voiceName,omitempty"`
 }
 
 type liveContent struct {
@@ -635,6 +648,13 @@ func (session *liveSession) buildSetup() liveSetup {
 	}
 	if backend.SystemPrompt != "" {
 		setup.SystemInstruction = &liveContent{Parts: []liveContentPart{{Text: backend.SystemPrompt}}}
+	}
+	if backend.Voice != "" {
+		setup.GenerationConfig.SpeechConfig = &liveSpeechConfig{
+			VoiceConfig: &liveVoiceConfig{
+				PrebuiltVoiceConfig: &livePrebuiltVoiceConfig{VoiceName: backend.Voice},
+			},
+		}
 	}
 	return setup
 }
