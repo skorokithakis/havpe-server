@@ -13,6 +13,9 @@ substitutions:
   voice_assist_thinking_phase_id: '4'
   # The voice assistant is replying to the command
   voice_assist_replying_phase_id: '5'
+  # The voice assistant is in a Live session. The server sends no per-turn
+  # events during Live, so the ring shows one calm look for the whole session.
+  voice_assist_live_session_phase_id: '6'
   # The voice assistant is not ready
   voice_assist_not_ready_phase_id: '10'
   # The voice assistant encountered an error
@@ -732,6 +735,27 @@ light:
               }
             }
       - addressable_lambda:
+          name: "Live Session"
+          update_interval: 50ms
+          lambda: |-
+            // The server sends only RUN_START (live=1) and RUN_END in Live, with
+            // no per-turn listening/speaking events, so one calm breathing look
+            // stands in for the whole session instead of the normal phase
+            // animations.
+            auto light_color = id(led_ring).current_values;
+            Color color(light_color.get_red() * 255, light_color.get_green() * 255,
+                  light_color.get_blue() * 255);
+            // Derive phase from millis() rather than a frame counter so the
+            // 4-second cycle does not change if update_interval is changed.
+            const float phase = (millis() % 4000) / 4000.0f;
+            // Smooth cosine breathing between 20% and full brightness; the floor
+            // keeps the ring visible, never fully dark, for the whole session.
+            const float breath = 0.5f - 0.5f * cosf(phase * 6.2831853f);
+            const uint8_t brightness = static_cast<uint8_t>((0.2f + 0.8f * breath) * 255.0f);
+            for (uint8_t i = 0; i < 12; i++) {
+              it[i] = color * brightness;
+            }
+      - addressable_lambda:
           name: "Muted or Silent"
           update_interval: 16ms
           lambda: |-
@@ -1114,6 +1138,8 @@ script:
             id(control_leds_voice_assistant_thinking_phase).execute();
           } else if (id(voice_assistant_phase) == ${voice_assist_replying_phase_id}) {
             id(control_leds_voice_assistant_replying_phase).execute();
+          } else if (id(voice_assistant_phase) == ${voice_assist_live_session_phase_id}) {
+            id(control_leds_voice_assistant_live_session_phase).execute();
           } else if (id(voice_assistant_phase) == ${voice_assist_error_phase_id}) {
             id(control_leds_voice_assistant_error_phase).execute();
           } else if (id(voice_assistant_phase) == ${voice_assist_not_ready_phase_id}) {
@@ -1234,6 +1260,16 @@ script:
           brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
           id: voice_assistant_leds
           effect: "Replying"
+
+  # Script executed while a Live session is active.
+  # One calm breathing look for the whole session because the server sends no
+  # per-turn events during Live.
+  - id: control_leds_voice_assistant_live_session_phase
+    then:
+      - light.turn_on:
+          brightness: !lambda return max( id(led_ring).current_values.get_brightness() , 0.2f );
+          id: voice_assistant_leds
+          effect: "Live Session"
 
   # Script executed when the voice assistant is in error
   # Fast Red Pulse
@@ -1981,6 +2017,10 @@ voice_assistant:
         then:
           - lambda: id(live_stop_word_active) = true;
           - micro_wake_word.enable_model: stop
+          # The server sends no per-turn events in Live, so show one calm
+          # breathing animation for the whole session.
+          - lambda: id(voice_assistant_phase) = ${voice_assist_live_session_phase_id};
+          - script.execute: control_leds
   on_wake_word_detected:
     - if:
         condition:
@@ -2042,14 +2082,23 @@ voice_assistant:
         id: media_mixing_input
         decibel_reduction: 0
         duration: 1.0s
-    # If the end happened because of an error, let the error phase on for a second
+    # If the end happened because of an error, let the error phase on for a second.
+    # The device is already idle during that second and can start a new session,
+    # so only reset the phase if it is still the error phase; otherwise a Live
+    # session started in that window would lose its LED phase, and Live sends no
+    # later events to restore it.
     - if:
         condition:
           lambda: return id(voice_assistant_phase) == ${voice_assist_error_phase_id};
         then:
           - delay: 1s
-    # Reset the voice assistant phase id and reset the LED animations.
-    - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+          - if:
+              condition:
+                lambda: return id(voice_assistant_phase) == ${voice_assist_error_phase_id};
+              then:
+                - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+        else:
+          - lambda: id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
     - script.execute: control_leds
   on_timer_finished:
     - switch.turn_on: timer_ringing

@@ -25,6 +25,13 @@ firmware with the ESPHome changes needed for interruptible Gemini Live audio:
     words still follow the original path and send their wake phrase in
     `VoiceAssistantRequest`; the stop model never starts a conversation,
     including a late detection just as a session becomes idle.
+  - A `Live Session` LED effect and phase script animate the ring with a slow
+    breathing pulse in the ring's configured colour from `on_start` until the
+    phase resets on `on_end`, `on_client_disconnected` or `on_error`. The server
+    sends no per-turn events during Live, so one calm look covers the whole
+    session instead of the normal listening/thinking/replying animations.
+    `on_end` resets the phase after the one-second error pulse only if it is
+    still the error phase, so a Live session started in that second keeps it.
 
 ## Personal overlay
 
