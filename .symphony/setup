@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/havpe-server"
+onnx_dir="$cache_dir/onnxruntime"
+model_path="$repo_root/silero_vad.onnx"
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+# Fall back to private Go caches when the default ones are read-only, as happens in
+# sandboxes that mount the home directory read-only.
+go_caches_writable=true
+for go_dir in "$(go env GOPATH)" "$(go env GOMODCACHE)" "$(go env GOCACHE)"; do
+	if ! mkdir -p "$go_dir" 2>/dev/null || [ ! -w "$go_dir" ]; then
+		go_caches_writable=false
+	fi
+done
+if [ "$go_caches_writable" = false ]; then
+	export GOPATH="$cache_dir/go"
+	export GOMODCACHE="$GOPATH/pkg/mod"
+	export GOCACHE="$cache_dir/go-build"
+fi
+
+if [ ! -d "$onnx_dir/include" ] || [ ! -d "$onnx_dir/lib" ]; then
+	wget -q -O "$tmp_dir/onnxruntime.nupkg" \
+		https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.18.1/microsoft.ml.onnxruntime.1.18.1.nupkg
+	unzip -q "$tmp_dir/onnxruntime.nupkg" \
+		'build/native/include/*' 'runtimes/linux-x64/native/*' -d "$tmp_dir/onnxruntime"
+	rm -rf "$onnx_dir"
+	mkdir -p "$onnx_dir"
+	mv "$tmp_dir/onnxruntime/build/native/include" "$onnx_dir/include"
+	mv "$tmp_dir/onnxruntime/runtimes/linux-x64/native" "$onnx_dir/lib"
+fi
+# The NuGet package ships only the unversioned libonnxruntime.so, while the binary
+# records the SONAME (libonnxruntime.so.1.18.1) as its dependency. The Dockerfile relies
+# on ldconfig to create this link; with a private prefix we create it ourselves.
+ln -sf libonnxruntime.so "$onnx_dir/lib/libonnxruntime.so.1.18.1"
+
+if [ ! -f "$model_path" ]; then
+	wget -q -O "$tmp_dir/v5.1.1.zip" \
+		https://github.com/snakers4/silero-vad/archive/refs/tags/v5.1.1.zip
+	unzip -q "$tmp_dir/v5.1.1.zip" \
+		silero-vad-5.1.1/src/silero_vad/data/silero_vad.onnx -d "$tmp_dir"
+	mv "$tmp_dir/silero-vad-5.1.1/src/silero_vad/data/silero_vad.onnx" "$model_path"
+fi
+
+CGO_ENABLED=1 \
+	LIBRARY_PATH="$onnx_dir/lib" \
+	C_INCLUDE_PATH="$onnx_dir/include" \
+	LD_RUN_PATH="$onnx_dir/lib" \
+	go build -o havpe-server .
+
+echo "Setup complete. Run .symphony/serve and open http://localhost:8085/."

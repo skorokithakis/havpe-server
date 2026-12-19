@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$repo_root"
+
+# Setup runs only once after a fresh clone, so the binary it built can be older than the
+# code under QA. Setup skips downloads that are already present, so rerunning it here
+# costs only an incremental build.
+"$repo_root/.symphony/setup"
+
+export API_PASSWORD="qa-password"
+
+# Without DEVICE_HOST the server falls back to mDNS discovery, subscribes to real Voice PE
+# devices on the LAN, and could take wake words away from the production server and record
+# real speech. Nothing listens on 127.0.0.1:6053, so the dashboard shows one disconnected
+# host, which is also useful for QA.
+export DEVICE_HOST="127.0.0.1"
+
+exec ./havpe-server \
+	-record-dir /tmp/havpe-server-qa-recordings \
+	-settings /tmp/havpe-server-qa-settings.json

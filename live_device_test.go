@@ -164,7 +164,7 @@ func TestHandleConnection_rejectsUnsupportedLiveDevice(t *testing.T) {
 		},
 	}
 
-	err := handleConnection(serveFakeDeviceWithFeatures(t, "kitchen", 0), "127.0.0.1", nil)
+	err := handleConnection(serveFakeDeviceWithFeatures(t, "kitchen", 0), "127.0.0.1", "127.0.0.1", nil)
 	if err == nil {
 		t.Fatal("expected an unsupported Live device to be rejected")
 	}

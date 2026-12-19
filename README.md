@@ -53,7 +53,7 @@ required.
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
 | `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Required at startup when any backend has `tools` enabled. |
 | `DEVICE_HOST`        | No       | Comma-separated list of Voice PE hostnames or IPs, for example `voice-kitchen.local,192.168.1.20`. If not set, the server discovers devices via mDNS. See [Multiple devices](#multiple-devices). |
-| `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs (HTTP Basic Auth).                           |
+| `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs and the status dashboard (HTTP Basic Auth).  |
 | `STT_LANGUAGE`       | No       | STT and TTS language code. Defaults to `en`.                                                   |
 | `TTS_SPEED`          | No       | TTS playback speed. Defaults to `1.0`; Soniox accepts `0.7` to `1.3`. The server does not check the range: with an out-of-range value, every reply fails and the device plays the error tone. |
 
@@ -438,6 +438,21 @@ docker run --network host \
 ```
 
 
+### Status dashboard
+
+A read-only HTML status page is served at `GET /` on port 8085, behind the
+same HTTP Basic Auth as `/settings` (any username and `API_PASSWORD`). It
+refreshes every 10 seconds and shows the configured services (Soniox, home
+tools, shortcuts, recording mode, device discovery), the chat backends and
+which devices use them, every device seen since the process started (connected
+or disconnected, with its address, backend, connection and last wake times),
+and totals since start for wake words, shortcut matches, chat requests, tool
+calls, TTS replies and errors. Only whether a secret is set and the name of its
+environment variable are shown; key values, passwords and the
+`HOME_COMMAND_URL` value are never rendered. The counters are in memory only and
+reset when the server restarts.
+
+
 ## Recording mode
 
 Recording mode captures raw audio from the device and saves it as WAV files
@@ -563,6 +578,20 @@ get a reply, and play the response back through the device you spoke to.
 ```bash
 go test ./...
 ```
+
+
+## QA dashboard
+
+To run the dashboard without real devices or API keys, after cloning run:
+
+```bash
+.symphony/setup
+.symphony/serve
+```
+
+`setup` downloads ONNX Runtime and the Silero VAD model and builds the server.
+`serve` starts it in recording mode. Open http://localhost:8085/ and use the
+password `qa-password`.
 
 
 ## Replies and follow-ups

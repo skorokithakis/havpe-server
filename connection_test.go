@@ -53,7 +53,7 @@ func runConnection(conn net.Conn) (connected chan struct{}, done chan error) {
 	connected = make(chan struct{}, 1)
 	done = make(chan error, 1)
 	go func() {
-		done <- handleConnection(conn, "127.0.0.1", func() { connected <- struct{}{} })
+		done <- handleConnection(conn, "127.0.0.1", "127.0.0.1", func() { connected <- struct{}{} })
 	}()
 	return connected, done
 }
@@ -78,7 +78,7 @@ func TestHandleConnection_refusesDuplicateLiveName(t *testing.T) {
 	waitConnected(t, firstConnected)
 
 	second := serveFakeDevice(t, "kitchen")
-	err := handleConnection(second, "127.0.0.1", nil)
+	err := handleConnection(second, "127.0.0.1", "127.0.0.1", nil)
 	if err == nil || !strings.Contains(err.Error(), "already connected") {
 		t.Fatalf("a connection with a live device name should be refused, got error %v", err)
 	}
@@ -87,7 +87,7 @@ func TestHandleConnection_refusesDuplicateLiveName(t *testing.T) {
 	// The refused connection must not have released the name on its way out: a third
 	// connection with the same name is refused while the first one is still connected.
 	third := serveFakeDevice(t, "kitchen")
-	err = handleConnection(third, "127.0.0.1", nil)
+	err = handleConnection(third, "127.0.0.1", "127.0.0.1", nil)
 	if err == nil || !strings.Contains(err.Error(), "already connected") {
 		t.Fatalf("the first connection should still hold the device name, got error %v", err)
 	}
@@ -107,7 +107,7 @@ func TestHandleConnection_refusesDuplicateLiveName(t *testing.T) {
 // TestHandleConnection_refusesEmptyName verifies that a device reporting an empty name
 // in its HelloResponse is not connected, since the name keys its TTS replies.
 func TestHandleConnection_refusesEmptyName(t *testing.T) {
-	err := handleConnection(serveFakeDevice(t, ""), "127.0.0.1", nil)
+	err := handleConnection(serveFakeDevice(t, ""), "127.0.0.1", "127.0.0.1", nil)
 	if err == nil || !strings.Contains(err.Error(), "empty name") {
 		t.Fatalf("a device with an empty name should be refused, got error %v", err)
 	}

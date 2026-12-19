@@ -459,6 +459,7 @@ type chatBackend struct {
 	Name         string
 	BaseURL      string
 	APIKey       string
+	APIKeyEnv    string // Environment variable the key came from, or empty when written in the backends file.
 	Model        string
 	SystemPrompt string
 	Tools        bool
@@ -586,6 +587,7 @@ func loadBackends(path string) (*backendsConfig, error) {
 			Name:         name,
 			BaseURL:      strings.TrimRight(baseURL, "/"),
 			APIKey:       apiKey,
+			APIKeyEnv:    backend.APIKeyEnv,
 			Model:        backend.Model,
 			SystemPrompt: backend.SystemPrompt,
 			Tools:        backend.Tools,
@@ -1110,6 +1112,7 @@ func tryShortcut(transcript string) (bool, error) {
 		if match == nil {
 			continue
 		}
+		statusShortcutMatches.Add(1)
 		var requestURL string
 		if commandTemplate, ok := homeShortcutCommand(shortcut.URL); ok {
 			expandedCommand := string(shortcut.Pattern.ExpandString(nil, commandTemplate, transcript, match))
@@ -1328,7 +1331,7 @@ func connectDevice(host string, onConnected func()) error {
 	// us who we are talking to. handleConnection builds them from the local IP.
 	localIP := conn.LocalAddr().(*net.TCPAddr).IP.String()
 
-	return handleConnection(conn, localIP, onConnected)
+	return handleConnection(conn, localIP, host, onConnected)
 }
 
 // connectForever connects to one configured device and keeps reconnecting to it for
@@ -1505,6 +1508,20 @@ func main() {
 		log.Fatalf("API_PASSWORD environment variable is required")
 	}
 
+	// The status dashboard reports whether the two secrets are set and which Soniox
+	// region and voice are configured, even when the service using them is off. Only
+	// their presence is kept, never the secret values.
+	statusSonioxAPIKeySet = os.Getenv("SONIOX_API_KEY") != ""
+	statusHomeCommandURLSet = os.Getenv("HOME_COMMAND_URL") != ""
+	statusSonioxRegion = os.Getenv("SONIOX_REGION")
+	if statusSonioxRegion == "" {
+		statusSonioxRegion = "us"
+	}
+	statusSonioxVoice = os.Getenv("SONIOX_VOICE")
+	if statusSonioxVoice == "" {
+		statusSonioxVoice = "Sebastian"
+	}
+
 	// In recording mode the Soniox credentials and chat backends are unused, so we skip
 	// them.
 	if recordDir == "" {
@@ -1530,14 +1547,8 @@ func main() {
 			if sonioxAPIKey == "" {
 				log.Fatalf("SONIOX_API_KEY environment variable is required")
 			}
-			region := os.Getenv("SONIOX_REGION")
-			if region == "" {
-				region = "us"
-			}
-			sonioxVoice = os.Getenv("SONIOX_VOICE")
-			if sonioxVoice == "" {
-				sonioxVoice = "Sebastian"
-			}
+			region := statusSonioxRegion
+			sonioxVoice = statusSonioxVoice
 			sttHost, ttsHost, err := sonioxHosts(region)
 			if err != nil {
 				log.Fatalf("%v", err)
@@ -1602,6 +1613,11 @@ func main() {
 	http.HandleFunc("/settings", handleSettings)
 	log.Printf("settings API enabled at /settings")
 
+	// The read-only status dashboard is always available, behind the same Basic Auth as
+	// the settings API.
+	http.HandleFunc("/", handleStatus)
+	log.Printf("status dashboard enabled at /")
+
 	// Serve tone.wav and error.wav from the working directory so the device can fetch them
 	// via its media player. The Content-Type header is set explicitly because http.ServeFile
 	// may sniff the wrong type for some WAV files.
@@ -1661,6 +1677,7 @@ func main() {
 	case len(hosts) > 0:
 		log.Printf("using DEVICE_HOST=%v", hosts)
 		for _, host := range hosts {
+			statusAddHost(host)
 			go connectForever(host)
 		}
 	default:
@@ -1697,10 +1714,11 @@ func endTurnIfNoAudio(writer io.Writer, pipeline *pipelineState) error {
 // non-nil error on any failure (dial error, handshake failure, read timeout, etc.).
 // localIP is the address the device should fetch audio from; the device-facing URLs are
 // built here because the reply URL embeds the device name learned during the handshake.
+// address is the host or IP this connection was dialed at, shown on the status dashboard.
 // onConnected is called once the handshake completes and the read loop starts; the caller
 // uses this to reset the reconnect backoff, and may pass nil when it has no use for it.
 // The caller is responsible for retrying.
-func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
+func handleConnection(conn net.Conn, localIP string, address string, onConnected func()) error {
 	defer conn.Close()
 
 	// done is closed when handleConnection returns, signalling the ping goroutine to exit.
@@ -1790,6 +1808,16 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 		return fmt.Errorf("device name %q is already connected, refusing this connection", deviceName)
 	}
 	defer releaseDeviceName(deviceName)
+	// The dashboard only reports the device as connected once the whole handshake has
+	// succeeded, so a connection that fails during detector setup, entity discovery or
+	// subscription is never shown as connected. The deferred disconnect therefore only
+	// marks the device lost when it was published as connected.
+	statusPublished := false
+	defer func() {
+		if statusPublished {
+			statusDeviceDisconnected(deviceName)
+		}
+	}()
 
 	// The VAD detector is created per connection because it carries RNN state for the
 	// audio it has scored and therefore cannot be shared between devices. Creating it
@@ -1842,6 +1870,12 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	// reset the reconnect backoff. This must happen before the read loop so that even
 	// a connection that drops immediately after the handshake resets the backoff.
 	log.Printf("handshake complete, entering read loop")
+	backendName := ""
+	if connection.backend != nil {
+		backendName = connection.backend.Name
+	}
+	statusDeviceConnected(deviceName, address, backendName)
+	statusPublished = true
 	if onConnected != nil {
 		onConnected()
 	}
@@ -2147,6 +2181,7 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 			return err
 		}
 		pipeline.live = run
+		statusRecordWake(connection.deviceName)
 		run.startMonitor()
 		log.Printf("Gemini Live session started for device %q backend=%s", connection.deviceName, connection.backend.Name)
 		return nil
@@ -2161,6 +2196,7 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 		startTime:         time.Now(),
 		transcriptChannel: make(chan string, 1),
 	}
+	statusRecordWake(connection.deviceName)
 
 	// Reset the VAD detector state so that state from a previous pipeline run does not
 	// bleed into the new one.
@@ -3118,6 +3154,7 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 	if backend.Live {
 		return "", false, fmt.Errorf("chat backend %q is a Gemini Live backend and cannot handle text replies", backend.Name)
 	}
+	statusChatRequests.Add(1)
 
 	if !connection.historyUpdatedAt.IsZero() && time.Since(connection.historyUpdatedAt) > conversationHistoryTimeout {
 		connection.clearHistory()
@@ -3305,6 +3342,7 @@ func executeToolCall(ctx context.Context, toolCall chatToolCall) string {
 // back to the model. Invalid arguments and failed sends become a failed tool result
 // rather than a Go error, so the model can correct itself and try again.
 func executeHomeToolCall(ctx context.Context, toolCall chatToolCall) string {
+	statusToolCalls.Add(1)
 	command, err := homeToolCommand(toolCall.Function.Name, toolCall.Function.Arguments)
 	if err != nil {
 		log.Printf("home tool %s rejected: %v", toolCall.Function.Name, err)
@@ -3747,6 +3785,7 @@ func validateHomeCommand(command string) error {
 // executeShortcutToolCall validates and carries out one shortcut management tool call.
 // Failures are returned as a failed tool result and never write the shortcuts file.
 func executeShortcutToolCall(toolCall chatToolCall) string {
+	statusToolCalls.Add(1)
 	if shortcutsFilePath == "" {
 		return "failed: shortcuts are not enabled"
 	}
@@ -3903,6 +3942,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 
 	if transcriptErr != nil {
 		log.Printf("STT error: %v", transcriptErr)
+		statusErrors.Add(1)
 		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_ERROR, []*api.VoiceAssistantEventData{
 			{Name: "code", Value: "pipeline-error"},
 			{Name: "message", Value: transcriptErr.Error()},
@@ -3922,6 +3962,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 
 	if strings.TrimSpace(transcript) == "" {
 		log.Printf("STT returned empty transcript, playing error sound")
+		statusErrors.Add(1)
 		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_STT_END, []*api.VoiceAssistantEventData{
 			{Name: "text", Value: ""},
 		}); err != nil {
@@ -3998,6 +4039,7 @@ func runPipelineResponse(writer io.Writer, pipeline *pipelineState, connection *
 			connection.publishedTTSStream = stream
 			pendingStream = stream
 			playbackURL = ttsResponseURL
+			statusTTSReplies.Add(1)
 		}
 	}
 
@@ -4063,6 +4105,7 @@ func playTone(writer io.Writer, ttsURL string) error {
 // continue_conversation flag on the device (see sendIntentEnd), and the error event
 // alone would leave it set.
 func sendPipelineError(writer io.Writer, message string, errorURL string) error {
+	statusErrors.Add(1)
 	if err := sendIntentEnd(writer, false); err != nil {
 		return err
 	}
