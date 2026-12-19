@@ -353,7 +353,10 @@ func dashboardBackendRows(config *backendsConfig) []dashboardBackend {
 		}
 		backendType := "Chat Completions"
 		if backend.Live {
-			backendType = "Gemini Live"
+			backendType = "Gemini Live, default voice"
+			if backend.Voice != "" {
+				backendType = "Gemini Live, voice " + backend.Voice
+			}
 		}
 		var key template.HTML
 		if backend.APIKeyEnv != "" {
