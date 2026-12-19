@@ -52,6 +52,12 @@ required.
 | `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
 | `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Required at startup when any backend has `tools` enabled. |
+| `SYMPHONY_BASE_URL`  | No       | Symphony daemon base URL for the Live ticket tools. Both this and `SYMPHONY_API_TOKEN` are needed to offer them. |
+| `SYMPHONY_API_TOKEN` | No       | Symphony API token for the Live ticket tools. Secret; only whether it is set is shown on the status page. |
+| `ANTHROPIC_API_KEY`  | No       | Anthropic API key for the Live `ask_claude` tool. Secret; only whether it is set is shown on the status page. |
+| `ANTHROPIC_MODEL`    | No       | Claude model for `ask_claude`. Defaults to `claude-opus-5-5`. |
+| `ANTHROPIC_BASE_URL` | No       | Anthropic API base URL for `ask_claude`. Defaults to `https://api.anthropic.com`. |
+| `TZ`                 | No       | Server time zone used by the Live `get_current_time` tool. |
 | `DEVICE_HOST`        | No       | Comma-separated list of Voice PE hostnames or IPs, for example `voice-kitchen.local,192.168.1.20`. If not set, the server discovers devices via mDNS. See [Multiple devices](#multiple-devices). |
 | `API_PASSWORD`       | Yes      | Password for the shortcuts and settings CRUD APIs and the status dashboard (HTTP Basic Auth).  |
 | `STT_LANGUAGE`       | No       | STT and TTS language code. Defaults to `en`.                                                   |
@@ -163,10 +169,11 @@ them.
   `BidiGenerateContent` WebSocket endpoint, and exactly one of `api_key` and
   `api_key_env` is required. Live devices do not use Soniox, transcript
   shortcuts, or conversation history across wake sessions. With `tools`
-  enabled they get the five home tools plus `end_conversation` independently;
-  the text `reply` and shortcut editing tools are not exposed. A session ends
-  on explicit stop, on `end_conversation`, or after 15 seconds without speech
-  or playback. A Live-only configuration does not require `SONIOX_API_KEY`;
+  enabled they get the five home tools, `end_conversation`, and the Live-only
+  tools described under [Gemini Live](#gemini-live) independently; the text
+  `reply` and shortcut editing tools are not exposed. A session ends on
+  explicit stop, on `end_conversation`, or after 15 seconds without speech or
+  playback. A Live-only configuration does not require `SONIOX_API_KEY`;
   mixed Live and Chat Completions configurations still do.
 
 ### Gemini Live
@@ -214,6 +221,19 @@ fetch, or a URL that is never fetched (20 second timeout), also ends the session
 and removes the URL. Only local wake words start Live sessions; announcements
 and Home Assistant started conversations are not used. Old single-use URLs
 return 404 and a replaced session cannot send a stale `RUN_END`.
+
+When a Live backend has `tools` enabled, it also gets `get_current_time`
+(server local date, time and time zone using `TZ`), `ask_claude` when
+`ANTHROPIC_API_KEY` is set (`ANTHROPIC_MODEL` defaults to `claude-opus-5-5`,
+`ANTHROPIC_BASE_URL` to `https://api.anthropic.com`), and the six Symphony
+ticket tools (`symphony_list_tickets`, `symphony_read_ticket`,
+`symphony_create_ticket`, `symphony_add_comment`, `symphony_ticket_action`,
+`symphony_list_projects`) when both `SYMPHONY_BASE_URL` and `SYMPHONY_API_TOKEN`
+are set. `symphony_ticket_action` can mark a ticket done, park it, or start a
+Draft ticket, and the model treats the user's "open tickets" as state Needs
+Input. Before creating or commenting on a ticket, or starting one, the model is
+told to read the details back and wait for a spoken yes; the device speaker is
+shared, so treat that confirmation as convenience rather than authentication.
 
 #### Hardware checks and recovery
 
@@ -443,14 +463,14 @@ docker run --network host \
 A read-only HTML status page is served at `GET /` on port 8085, behind the
 same HTTP Basic Auth as `/settings` (any username and `API_PASSWORD`). It
 refreshes every 10 seconds and shows the configured services (Soniox, home
-tools, shortcuts, recording mode, device discovery), the chat backends and
-which devices use them, every device seen since the process started (connected
-or disconnected, with its address, backend, connection and last wake times),
-and totals since start for wake words, shortcut matches, chat requests, tool
-calls, TTS replies and errors. Only whether a secret is set and the name of its
-environment variable are shown; key values, passwords and the
-`HOME_COMMAND_URL` value are never rendered. The counters are in memory only and
-reset when the server restarts.
+tools, Symphony tools, Claude, clock, shortcuts, recording mode, device
+discovery), the chat backends and which devices use them, every device seen
+since the process started (connected or disconnected, with its address,
+backend, connection and last wake times), and totals since start for wake
+words, shortcut matches, chat requests, tool calls, TTS replies and errors. Only
+whether a secret is set and the name of its environment variable are shown; key
+values, passwords and the `HOME_COMMAND_URL` value are never rendered. The
+counters are in memory only and reset when the server restarts.
 
 
 ## Recording mode

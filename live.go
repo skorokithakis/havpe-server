@@ -32,8 +32,8 @@ const (
 
 var errLiveSessionClosed = errors.New("live session is closed")
 
-// liveToolTimeout bounds one asynchronous home tool action. A test may shorten it.
-var liveToolTimeout = 10 * time.Second
+// liveHomeToolTimeout bounds one asynchronous home tool action. A test may shorten it.
+var liveHomeToolTimeout = 10 * time.Second
 
 // liveEndReason says why a Live session stopped. Integration only needs to know that
 // the session ended, but logging and tests distinguish the causes.
@@ -478,6 +478,12 @@ func (session *liveSession) removePendingToolCall(id string, pending *pendingLiv
 	session.toolCallsMutex.Unlock()
 }
 
+func (session *liveSession) hasPendingToolCalls() bool {
+	session.toolCallsMutex.Lock()
+	defer session.toolCallsMutex.Unlock()
+	return len(session.toolCalls) > 0
+}
+
 func (session *liveSession) beginPendingToolCall(id string, pending *pendingLiveToolCall) bool {
 	session.toolCallsMutex.Lock()
 	defer session.toolCallsMutex.Unlock()
@@ -533,7 +539,7 @@ func (session *liveSession) idleExpired() bool {
 	if !playbackActive && check != nil && !check() {
 		playbackActive = true
 	}
-	if userSpeaking || playbackActive {
+	if userSpeaking || playbackActive || session.hasPendingToolCalls() {
 		session.stateMutex.Lock()
 		session.lastActivity = time.Now()
 		session.idleActive = true
@@ -608,26 +614,12 @@ type liveFunctionDeclaration struct {
 	ParametersJSONSchema *chatToolParameters `json:"parametersJsonSchema,omitempty"`
 }
 
-// liveToolDeclarations contains only the existing home actions when tools are enabled
-// and always the end_conversation action. Shortcut editing and the text reply tool are
-// deliberately absent because Gemini Live speaks directly and has no transcript-first
-// shortcuts.
-func liveToolDeclarations(toolsEnabled bool) []liveFunctionDeclaration {
-	declarations := make([]liveFunctionDeclaration, 0, len(homeToolDefinitions)+1)
-	if toolsEnabled {
-		for _, definition := range homeToolDefinitions {
-			parameters := definition.Function.Parameters
-			declarations = append(declarations, liveFunctionDeclaration{
-				Name:                 definition.Function.Name,
-				Description:          definition.Function.Description,
-				ParametersJSONSchema: &parameters,
-			})
-		}
+func (session *liveSession) liveToolDeclarations() []liveFunctionDeclaration {
+	specs := session.liveToolSpecs()
+	declarations := make([]liveFunctionDeclaration, 0, len(specs))
+	for _, spec := range specs {
+		declarations = append(declarations, spec.declaration())
 	}
-	declarations = append(declarations, liveFunctionDeclaration{
-		Name:        "end_conversation",
-		Description: "End the current conversation. Call this when the user asks to stop, says goodbye, or wants to finish talking.",
-	})
 	return declarations
 }
 
@@ -643,7 +635,7 @@ func (session *liveSession) buildSetup() liveSetup {
 			ResponseModalities: []string{"AUDIO"},
 		},
 		Tools: []liveTool{{
-			FunctionDeclarations: liveToolDeclarations(backend.Tools),
+			FunctionDeclarations: session.liveToolDeclarations(),
 		}},
 	}
 	if backend.SystemPrompt != "" {
@@ -953,6 +945,81 @@ func (session *liveSession) handleServerContent(content *liveServerContent) {
 	}
 }
 
+// liveToolSpec describes one tool the Live session can declare and dispatch. A
+// positive timeout runs the tool asynchronously and lets toolCallCancellation stop it;
+// a zero timeout keeps it synchronous in the Gemini reader loop. kind names the tool in
+// logs and timeout results.
+type liveToolSpec struct {
+	name        string
+	kind        string
+	description string
+	parameters  *chatToolParameters
+	timeout     time.Duration
+	execute     func(ctx context.Context, call liveFunctionCall) (string, bool)
+}
+
+func (spec liveToolSpec) declaration() liveFunctionDeclaration {
+	return liveFunctionDeclaration{
+		Name:                 spec.name,
+		Description:          spec.description,
+		ParametersJSONSchema: spec.parameters,
+	}
+}
+
+// liveToolSpecs returns the tools this session declares and can dispatch. Each new tool
+// kind only needs a spec here (or a helper called from here). Shortcut editing and the
+// text reply tool are deliberately absent because Gemini Live speaks directly and has
+// no transcript-first shortcuts.
+func (session *liveSession) liveToolSpecs() []liveToolSpec {
+	specs := []liveToolSpec{{
+		name:        "end_conversation",
+		kind:        "conversation",
+		description: "End the current conversation. Call this when the user asks to stop, says goodbye, or wants to finish talking.",
+		execute: func(_ context.Context, _ liveFunctionCall) (string, bool) {
+			log.Printf("Gemini Live session for device %q: ending conversation by model request",
+				session.config.deviceName)
+			return "ending conversation", true
+		},
+	}}
+	if session.config.backend.Tools {
+		for _, definition := range homeToolDefinitions {
+			parameters := definition.Function.Parameters
+			specs = append(specs, liveToolSpec{
+				name:        definition.Function.Name,
+				kind:        "home command",
+				description: definition.Function.Description,
+				parameters:  &parameters,
+				timeout:     liveHomeToolTimeout,
+				execute:     executeLiveHomeToolCall,
+			})
+		}
+		specs = append(specs, symphonyLiveToolSpecs()...)
+		specs = append(specs, claudeLiveToolSpecs()...)
+	}
+	return specs
+}
+
+func (session *liveSession) liveToolFor(name string) (liveToolSpec, bool) {
+	for _, spec := range session.liveToolSpecs() {
+		if spec.name == name {
+			return spec, true
+		}
+	}
+	return liveToolSpec{}, false
+}
+
+func executeLiveHomeToolCall(ctx context.Context, call liveFunctionCall) (string, bool) {
+	arguments := strings.TrimSpace(string(call.Args))
+	if arguments == "" {
+		arguments = "{}"
+	}
+	result := executeHomeToolCall(ctx, chatToolCall{
+		Type:     "function",
+		Function: chatToolCallFunction{Name: call.Name, Arguments: arguments},
+	})
+	return result, false
+}
+
 func (session *liveSession) handleToolCall(conn *websocket.Conn, toolCall *liveToolCall) error {
 	if len(toolCall.FunctionCalls) == 0 {
 		return nil
@@ -961,11 +1028,21 @@ func (session *liveSession) handleToolCall(conn *websocket.Conn, toolCall *liveT
 	var responses []liveFunctionResponse
 	endConversation := false
 	for _, call := range toolCall.FunctionCalls {
-		if session.config.backend.Tools && isHomeToolName(call.Name) {
-			session.startHomeToolCall(conn, call)
+		tool, ok := session.liveToolFor(call.Name)
+		if !ok {
+			result := session.rejectLiveTool(call.Name)
+			responses = append(responses, liveFunctionResponse{
+				ID:       call.ID,
+				Name:     call.Name,
+				Response: map[string]any{"result": result},
+			})
 			continue
 		}
-		result, end := session.executeLiveFunctionCall(session.ctx, call)
+		if tool.timeout > 0 {
+			session.startAsyncToolCall(conn, call, tool)
+			continue
+		}
+		result, end := tool.execute(session.ctx, call)
 		if end {
 			endConversation = true
 		}
@@ -989,17 +1066,19 @@ func (session *liveSession) handleToolCall(conn *websocket.Conn, toolCall *liveT
 	return nil
 }
 
-func isHomeToolName(name string) bool {
-	switch name {
-	case "set_lights", "set_light_brightness", "set_device", "set_automation", "open_building_door":
-		return true
-	default:
-		return false
+func (session *liveSession) rejectLiveTool(name string) string {
+	if !session.config.backend.Tools {
+		log.Printf("Gemini Live session for device %q rejected tool %q: tools are disabled",
+			session.config.deviceName, name)
+	} else {
+		log.Printf("Gemini Live session for device %q rejected unsupported tool %q",
+			session.config.deviceName, name)
 	}
+	return fmt.Sprintf("failed: unknown tool %q", name)
 }
 
-func (session *liveSession) startHomeToolCall(conn *websocket.Conn, call liveFunctionCall) {
-	ctx, cancel := context.WithTimeout(session.ctx, liveToolTimeout)
+func (session *liveSession) startAsyncToolCall(conn *websocket.Conn, call liveFunctionCall, tool liveToolSpec) {
+	ctx, cancel := context.WithTimeout(session.ctx, tool.timeout)
 	pending := &pendingLiveToolCall{ctx: ctx, cancel: cancel}
 	if call.ID != "" {
 		session.toolCallsMutex.Lock()
@@ -1011,50 +1090,18 @@ func (session *liveSession) startHomeToolCall(conn *websocket.Conn, call liveFun
 	}
 	go func() {
 		defer cancel()
+		defer session.touchActivity()
 		if !session.beginPendingToolCall(call.ID, pending) {
 			session.removePendingToolCall(call.ID, pending)
 			return
 		}
-		result, _ := session.executeLiveFunctionCall(ctx, call)
+		result, _ := tool.execute(ctx, call)
 		if !pending.isCancelled() && errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			log.Printf("Gemini Live home tool %q timed out after %v", call.Name, liveToolTimeout)
-			result = "failed: home command timed out"
+			log.Printf("Gemini Live %s %q timed out after %v", tool.kind, call.Name, tool.timeout)
+			result = fmt.Sprintf("failed: %s timed out", tool.kind)
 		}
 		if err := session.writePendingToolResponse(conn, call, pending, result); err != nil && !session.isEnding() {
 			session.finish(liveEndReasonError, err)
 		}
 	}()
-}
-
-func (session *liveSession) executeLiveFunctionCall(ctx context.Context, call liveFunctionCall) (string, bool) {
-	if call.Name == "end_conversation" {
-		log.Printf("Gemini Live session for device %q: ending conversation by model request",
-			session.config.deviceName)
-		return "ending conversation", true
-	}
-	if !session.config.backend.Tools {
-		log.Printf("Gemini Live session for device %q rejected tool %q: tools are disabled",
-			session.config.deviceName, call.Name)
-		return fmt.Sprintf("failed: unknown tool %q", call.Name), false
-	}
-	if !isHomeToolName(call.Name) {
-		log.Printf("Gemini Live session for device %q rejected unsupported tool %q",
-			session.config.deviceName, call.Name)
-		return fmt.Sprintf("failed: unknown tool %q", call.Name), false
-	}
-	if err := ctx.Err(); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return "failed: home command timed out", false
-		}
-		return "failed: cancelled", false
-	}
-	arguments := strings.TrimSpace(string(call.Args))
-	if arguments == "" {
-		arguments = "{}"
-	}
-	result := executeHomeToolCall(ctx, chatToolCall{
-		Type:     "function",
-		Function: chatToolCallFunction{Name: call.Name, Arguments: arguments},
-	})
-	return result, false
 }

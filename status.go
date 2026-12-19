@@ -247,6 +247,60 @@ func dashboardServiceRows(settingsValue settings, recordingMode bool) []dashboar
 		homeToolsDetails = template.HTML("Used by backends " + template.HTMLEscapeString(strings.Join(toolBackends, ", ")))
 	}
 
+	var liveToolBackends []string
+	if config != nil {
+		for name, backend := range config.Backends {
+			if backend != nil && backend.Live && backend.Tools {
+				liveToolBackends = append(liveToolBackends, name)
+			}
+		}
+	}
+	sort.Strings(liveToolBackends)
+	liveToolsOn := len(liveToolBackends) > 0
+	liveToolBackendsDetails := template.HTML("")
+	switch {
+	case len(liveToolBackends) == 1:
+		liveToolBackendsDetails = template.HTML("Used by backend " + template.HTMLEscapeString(liveToolBackends[0]))
+	case len(liveToolBackends) > 1:
+		liveToolBackendsDetails = template.HTML("Used by backends " + template.HTMLEscapeString(strings.Join(liveToolBackends, ", ")))
+	}
+
+	symphonyBaseURL := strings.TrimSpace(os.Getenv("SYMPHONY_BASE_URL"))
+	symphonyAPITokenSet := strings.TrimSpace(os.Getenv("SYMPHONY_API_TOKEN")) != ""
+	symphonyToolsOn := liveToolsOn && symphonyBaseURL != "" && symphonyAPITokenSet
+	symphonyParts := make([]string, 0, 2)
+	if symphonyBaseURL != "" {
+		symphonyParts = append(symphonyParts, "Base URL "+string(codeSpan(symphonyBaseURL)))
+	} else {
+		symphonyParts = append(symphonyParts, "Base URL not set")
+	}
+	if liveToolBackendsDetails != "" {
+		symphonyParts = append(symphonyParts, string(liveToolBackendsDetails))
+	}
+	symphonyDetails := template.HTML(strings.Join(symphonyParts, ", "))
+
+	anthropicAPIKeySet := strings.TrimSpace(os.Getenv("ANTHROPIC_API_KEY")) != ""
+	claudeOn := liveToolsOn && anthropicAPIKeySet
+	claudeModel := strings.TrimSpace(os.Getenv("ANTHROPIC_MODEL"))
+	if claudeModel == "" {
+		claudeModel = defaultAnthropicModel
+	}
+	claudeBaseURL := strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+	if claudeBaseURL == "" {
+		claudeBaseURL = defaultAnthropicBaseURL
+	}
+	claudeParts := []string{
+		"Model " + string(codeSpan(claudeModel)),
+		"Base URL " + string(codeSpan(claudeBaseURL)),
+	}
+	if liveToolBackendsDetails != "" {
+		claudeParts = append(claudeParts, string(liveToolBackendsDetails))
+	}
+	claudeDetails := template.HTML(strings.Join(claudeParts, ", "))
+
+	clockOn := liveToolsOn
+	clockDetails := template.HTML("Time zone " + string(codeSpan(serverTimeZone())))
+
 	shortcutsOn := shortcutsFilePath != ""
 	shortcutsMutex.RLock()
 	shortcutCount := len(shortcuts)
@@ -293,6 +347,27 @@ func dashboardServiceRows(settingsValue settings, recordingMode bool) []dashboar
 			Details: homeToolsDetails,
 		},
 		{
+			Name:    "Symphony tools",
+			State:   onOffState(symphonyToolsOn),
+			Off:     !symphonyToolsOn,
+			Key:     dashboardSecretKey(symphonyAPITokenSet, "SYMPHONY_API_TOKEN"),
+			Details: symphonyDetails,
+		},
+		{
+			Name:    "Claude (ask_claude)",
+			State:   onOffState(claudeOn),
+			Off:     !claudeOn,
+			Key:     dashboardSecretKey(anthropicAPIKeySet, "ANTHROPIC_API_KEY"),
+			Details: claudeDetails,
+		},
+		{
+			Name:    "Clock (get_current_time)",
+			State:   onOffState(clockOn),
+			Off:     !clockOn,
+			Key:     template.HTML("n/a"),
+			Details: clockDetails,
+		},
+		{
 			Name:    "Shortcuts",
 			State:   onOffState(shortcutsOn),
 			Off:     !shortcutsOn,
@@ -320,6 +395,22 @@ func onOffState(on bool) string {
 		return "On"
 	}
 	return "Off"
+}
+
+func serverTimeZone() string {
+	location := time.Local
+	zoneID := location.String()
+	if name := strings.TrimSpace(os.Getenv("TZ")); name != "" {
+		if loaded, err := time.LoadLocation(name); err == nil {
+			location = loaded
+			zoneID = loaded.String()
+		}
+	}
+	if zoneID == "" || zoneID == "Local" {
+		zoneName, _ := time.Now().In(location).Zone()
+		zoneID = zoneName
+	}
+	return zoneID
 }
 
 // dashboardBackendRows lists the loaded backends, default first and the rest sorted by

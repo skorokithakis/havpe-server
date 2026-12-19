@@ -744,6 +744,59 @@ func TestLiveSessionIdleTimeout(t *testing.T) {
 			t.Errorf("end reason: got %s, want idle timeout", session.endReason())
 		}
 	})
+
+	t.Run("pending tool call prevents idle timeout until it finishes", func(t *testing.T) {
+		originalHomeURL := homeCommandURL
+		t.Cleanup(func() { homeCommandURL = originalHomeURL })
+		requestStarted := make(chan struct{})
+		release := make(chan struct{})
+		homeServer := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			close(requestStarted)
+			select {
+			case <-release:
+				writer.WriteHeader(http.StatusOK)
+			case <-request.Context().Done():
+			}
+		}))
+		defer homeServer.Close()
+		homeCommandURL = homeServer.URL
+
+		session, fake, conn, _, _ := startTestLiveSession(t, true, 150*time.Millisecond, 8)
+		writeFakeServerMessage(t, conn, map[string]any{
+			"toolCall": map[string]any{
+				"functionCalls": []any{map[string]any{
+					"id":   "call-slow",
+					"name": "set_lights",
+					"args": map[string]any{"room": "kitchen", "state": "off"},
+				}},
+			},
+		})
+		select {
+		case <-requestStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("home tool request did not start")
+		}
+		select {
+		case <-session.done():
+			t.Fatalf("session ended while a tool call was pending: %s", session.endReason())
+		case <-time.After(300 * time.Millisecond):
+		}
+		close(release)
+		responseMessage := fake.waitClientMessage(t)
+		responses := responseMessage["toolResponse"].(map[string]any)["functionResponses"].([]any)
+		if len(responses) != 1 {
+			t.Fatalf("tool responses: got %d, want 1", len(responses))
+		}
+		select {
+		case <-session.done():
+			t.Fatal("session ended immediately after the tool call finished")
+		case <-time.After(50 * time.Millisecond):
+		}
+		waitSessionDone(t, session, 2*time.Second)
+		if session.endReason() != liveEndReasonIdle {
+			t.Errorf("end reason: got %s, want idle timeout", session.endReason())
+		}
+	})
 }
 
 func TestLiveSessionPlaybackQueueOverflowDiscardsTurnAndKeepsSession(t *testing.T) {
@@ -1183,9 +1236,9 @@ func TestLiveSessionHeldToolCallCancelledBeforeResponseWrite(t *testing.T) {
 func TestLiveSessionHomeToolTimeoutReturnsFailure(t *testing.T) {
 	originalHomeURL := homeCommandURL
 	t.Cleanup(func() { homeCommandURL = originalHomeURL })
-	originalTimeout := liveToolTimeout
-	t.Cleanup(func() { liveToolTimeout = originalTimeout })
-	liveToolTimeout = 50 * time.Millisecond
+	originalTimeout := liveHomeToolTimeout
+	t.Cleanup(func() { liveHomeToolTimeout = originalTimeout })
+	liveHomeToolTimeout = 50 * time.Millisecond
 
 	requestStarted := make(chan struct{})
 	requestEnded := make(chan struct{})
@@ -1222,8 +1275,8 @@ func TestLiveSessionHomeToolTimeoutReturnsFailure(t *testing.T) {
 		t.Errorf("timed-out tool response: %#v", response)
 	}
 	result := response["response"].(map[string]any)["result"].(string)
-	if !strings.Contains(result, "failed:") || !strings.Contains(result, "timed out") {
-		t.Errorf("timed-out tool result: got %q, want a failed timeout result", result)
+	if !strings.Contains(result, "failed:") || !strings.Contains(result, "home command timed out") {
+		t.Errorf("timed-out tool result: got %q, want a failed home command timeout result", result)
 	}
 	select {
 	case <-requestEnded:

@@ -1540,6 +1540,27 @@ func main() {
 				log.Fatalf("HOME_COMMAND_URL environment variable is required when a backend has tools enabled")
 			}
 			log.Printf("home tools enabled")
+			symphonyBaseURL = os.Getenv("SYMPHONY_BASE_URL")
+			symphonyAPIToken = os.Getenv("SYMPHONY_API_TOKEN")
+			if symphonyConfigured() {
+				log.Printf("Symphony tools enabled")
+			} else {
+				log.Printf("Symphony tools disabled: SYMPHONY_BASE_URL and SYMPHONY_API_TOKEN must both be set")
+			}
+			anthropicAPIKey = os.Getenv("ANTHROPIC_API_KEY")
+			anthropicModel = os.Getenv("ANTHROPIC_MODEL")
+			if strings.TrimSpace(anthropicModel) == "" {
+				anthropicModel = defaultAnthropicModel
+			}
+			anthropicBaseURL = os.Getenv("ANTHROPIC_BASE_URL")
+			if strings.TrimSpace(anthropicBaseURL) == "" {
+				anthropicBaseURL = defaultAnthropicBaseURL
+			}
+			if claudeConfigured() {
+				log.Printf("Claude tools enabled (model=%s)", anthropicModelID())
+			} else {
+				log.Printf("Claude tools disabled: ANTHROPIC_API_KEY is not set")
+			}
 		}
 
 		if activeBackends.usesSoniox() {
