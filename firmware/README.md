@@ -26,6 +26,25 @@ firmware with the ESPHome changes needed for interruptible Gemini Live audio:
     `VoiceAssistantRequest`; the stop model never starts a conversation,
     including a late detection just as a session becomes idle.
 
+## Personal overlay
+
+`firmware/stavros.yaml` includes `firmware/voice-pe-live.yaml` as a package
+and applies the device owner's customisations on top: fixed Wi-Fi credentials,
+the two custom `stavrobot` and `stop` wake word models, and removal of the
+stock wake words, VAD, and wake word sensitivity select.
+
+It needs a local `firmware/secrets.yaml` (gitignored) defining `wifi_ssid` and
+`wifi_password`:
+
+```bash
+/tmp/esphome-live/bin/esphome config firmware/stavros.yaml
+/tmp/esphome-live/bin/esphome compile firmware/stavros.yaml
+```
+
+The compiled images are written under
+`firmware/.esphome/build/home-assistant-voice/build/` as with the base
+configuration.
+
 ## Plaintext API and OTA warning
 
 This firmware deliberately disables ESPHome API encryption and

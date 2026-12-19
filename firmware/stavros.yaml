@@ -1,0 +1,41 @@
+# Personal Voice PE Live firmware overlay.
+# Includes the pinned Live configuration as a package so the upstream-based
+# files stay unmodified, and applies the device owner's customisations here.
+packages:
+  home-assistant-voice-live: !include voice-pe-live.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+micro_wake_word:
+  # Replace the three stock wake words with the two models this device uses.
+  # stop is removed and added again instead of using !extend, because !extend
+  # keeps it at index 0 and ESPHome enables only the first model by default,
+  # which would leave stavrobot disabled on a fresh boot.
+  models:
+    - id: !remove okay_nabu
+    - id: !remove hey_jarvis
+    - id: !remove hey_mycroft
+    - id: !remove stop
+    - id: stavrobot
+      model: https://home.stavros.io/stavrobot.json
+    - id: stop
+      model: https://home.stavros.io/stop.json
+      internal: true
+  # The previous custom firmware on this device ran without the microWakeWord
+  # VAD model, so it is removed here to keep wake word behaviour unchanged.
+  vad: !remove
+
+# The sensitivity select only adjusted the removed stock model cutoffs; without
+# it the select has nothing to control and would only expose a dead entity.
+select:
+  - id: !remove wake_word_sensitivity
+
+# Several package triggers still call apply_wake_word_sensitivity. Keep the
+# script id as an empty replacement instead of removing it, because the
+# package's version references the removed stock model ids and select.
+script:
+  - id: !remove apply_wake_word_sensitivity
+  - id: apply_wake_word_sensitivity
+    then: []
