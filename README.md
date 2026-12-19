@@ -11,8 +11,8 @@ tools), and plays back the reply with Soniox TTS.
 ## Prerequisites
 
 - Docker
-- A Soniox API key
-- An API key for the chat backend, for example OpenAI
+- A Soniox API key, unless every device uses a Gemini Live backend
+- An API key for the chat backend, for example OpenAI, or a Google AI Studio key for Gemini Live
 - One or more Voice PE devices on the same network, reachable on port 6053
 
 
@@ -36,12 +36,19 @@ api:
 If there is an `encryption:` block with a `key:` underneath it, delete both
 lines. Then re-flash the firmware to the device.
 
+Gemini Live devices also need the live-capable Voice PE firmware, built from
+`firmware/voice-pe-live.yaml`; see [firmware/README.md](firmware/README.md) for
+the pinned ESPHome version and build steps. The server rejects a device mapped
+to a Live backend if its firmware does not advertise the live-session feature
+flag (256) and logs a clear error explaining that the live-capable firmware is
+required.
+
 
 ## Configuration
 
 | Variable             | Required | Description                                                                                    |
 |----------------------|----------|------------------------------------------------------------------------------------------------|
-| `SONIOX_API_KEY`     | Yes*     | Your Soniox API key. Not required in recording mode.                                           |
+| `SONIOX_API_KEY`     | Yes*     | Your Soniox API key. Not required in recording mode, or when every configured device backend uses Gemini Live. |
 | `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
 | `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Required at startup when any backend has `tools` enabled. |
@@ -83,10 +90,11 @@ the connection of the second one and retries later.
 
 ### Soniox
 
-Soniox is used for both speech-to-text and text-to-speech. `SONIOX_API_KEY` is
-required outside recording mode. `SONIOX_REGION` must match the region that the
-Soniox project owning the key was created in, because Soniox keys are scoped to
-one cluster. An EU project key only works with `SONIOX_REGION=eu`. An unknown
+Soniox is used for both speech-to-text and text-to-speech for non-Live devices.
+`SONIOX_API_KEY` is required outside recording mode unless every device uses a
+Gemini Live backend. `SONIOX_REGION` must match the region that the Soniox
+project owning the key was created in, because Soniox keys are scoped to one
+cluster. An EU project key only works with `SONIOX_REGION=eu`. An unknown
 region stops the server at startup.
 
 The `stt_language` setting (from `STT_LANGUAGE` or the settings file) is also
@@ -147,6 +155,83 @@ them.
   startup if the file is missing or invalid, a required field is missing, both
   or neither of `api_key` and `api_key_env` are set, or a referenced key
   variable is empty.
+- A backend with `"live": true` uses Gemini Live through Google AI Studio
+  instead of Chat Completions. `model` is the Live model (for example
+  `gemini-3.8-live`), `base_url` is optional and defaults to Google's
+  `BidiGenerateContent` WebSocket endpoint, and exactly one of `api_key` and
+  `api_key_env` is required. Live devices do not use Soniox, transcript
+  shortcuts, or conversation history across wake sessions. With `tools`
+  enabled they get the five home tools plus `end_conversation` independently;
+  the text `reply` and shortcut editing tools are not exposed. A session ends
+  on explicit stop, on `end_conversation`, or after 15 seconds without speech
+  or playback. A Live-only configuration does not require `SONIOX_API_KEY`;
+  mixed Live and Chat Completions configurations still do.
+
+### Gemini Live
+
+Live sessions are enabled per device by mapping the device to a backend with
+`"live": true`:
+
+```json
+{
+  "default": "openai",
+  "devices": {
+    "kitchen": "gemini-live"
+  },
+  "backends": {
+    "openai": {
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "model": "gpt-4.1-mini",
+      "tools": true
+    },
+    "gemini-live": {
+      "live": true,
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemini-3.8-live",
+      "system_prompt": "You are a home voice assistant. Reply very briefly, and answer in the user's language.",
+      "tools": true
+    }
+  }
+}
+```
+
+A Live wake word starts one Gemini Live session with the session's `RUN_START`
+event carrying `live=1` and a unique, single-use `url`. The device streams 16 kHz
+mono PCM (preferring the second microphone channel, `data2`, when present) while
+a paced continuous 24 kHz mono WAV stream plays on its media player. The WAV
+includes silence between turns, keeps a small bounded lead and never catches up
+with a burst after a slow read. When Gemini interrupts, queued audio and the
+partially consumed current chunk are dropped without ending the WAV stream.
+
+The session ends on explicit device stop, on the model's `end_conversation`
+tool, after 15 seconds without speech or playback, or on a Gemini error. Server
+end sends `RUN_END` and closes the WAV stream; a failed or disconnected playback
+fetch, or a URL that is never fetched (20 second timeout), also ends the session
+and removes the URL. Only local wake words start Live sessions; announcements
+and Home Assistant started conversations are not used. Old single-use URLs
+return 404 and a replaced session cannot send a stale `RUN_END`.
+
+#### Hardware checks and recovery
+
+1. Build and flash the live-capable firmware using
+   [firmware/README.md](firmware/README.md), configure the device name in
+   `devices`, and start the server. The connection log's
+   `DeviceInfoResponse` line should show `voice_assistant_feature_flags` with
+   bit 256 set.
+2. Say the local wake word and confirm the spoken reply starts streaming. While
+   it speaks, interrupt it by speaking again; queued speech should stop promptly
+   and the model should answer the new speech. If `tools` is enabled, ask it to
+   turn a light on or off and confirm the home command runs.
+3. Say "stop" or "hang up" (or trigger the device's stop path) and confirm the
+   microphone closes and the reply audio stops. Repeat with a wake followed by
+   silence: the session should end after 15 seconds without speech or playback.
+4. Disconnect or stop the server while a session is playing. The device should
+   return to idle after the media player finishes or times out; restart the
+   server and confirm the device reconnects. If a session is stuck, say the
+   stop wake word or restart the server; the device reconnects with backoff or
+   mDNS discovery. Re-flash the official firmware if you need to return the
+   device to non-Live operation.
 
 Each device keeps its own conversation history. A request sends the system
 prompt (if set), the history, and the new user message; the assistant reply is

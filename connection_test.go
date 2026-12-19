@@ -15,6 +15,13 @@ import (
 // handleConnection talks to.
 func serveFakeDevice(t *testing.T, name string) net.Conn {
 	t.Helper()
+	return serveFakeDeviceWithFeatures(t, name, 0)
+}
+
+// serveFakeDeviceWithFeatures is serveFakeDevice with voice assistant feature flags
+// reported in DeviceInfoResponse.
+func serveFakeDeviceWithFeatures(t *testing.T, name string, featureFlags uint32) net.Conn {
+	t.Helper()
 	client, device := net.Pipe()
 	t.Cleanup(func() { device.Close() })
 	go func() {
@@ -29,7 +36,7 @@ func serveFakeDevice(t *testing.T, name string) net.Conn {
 			case messageTypeHelloRequest:
 				sendMessage(device, messageTypeHelloResponse, &api.HelloResponse{Name: name})
 			case messageTypeDeviceInfoRequest:
-				sendMessage(device, messageTypeDeviceInfoResponse, &api.DeviceInfoResponse{})
+				sendMessage(device, messageTypeDeviceInfoResponse, &api.DeviceInfoResponse{Name: name, VoiceAssistantFeatureFlags: featureFlags})
 			case messageTypeListEntitiesRequest:
 				sendMessage(device, messageTypeListEntitiesDoneResponse, &api.ListEntitiesDoneResponse{})
 			case messageTypePingRequest:

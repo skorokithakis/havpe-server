@@ -182,6 +182,10 @@ func saveSettings(path string, s settings) error {
 // OS-level TCP keepalive fires (~2 hours on Linux).
 const readDeadline = 60 * time.Second
 
+// writeDeadline bounds writes to the device socket so a wedged connection cannot block
+// a ping, tool response, or live-session teardown indefinitely.
+const writeDeadline = 10 * time.Second
+
 // backoffInitial is the starting delay for the reconnect backoff.
 const backoffInitial = 1 * time.Second
 
@@ -276,6 +280,24 @@ type connectionState struct {
 	// historyUpdatedAt is when the last successful turn was appended to history, used
 	// to expire old conversations.
 	historyUpdatedAt time.Time
+	// baseURL is the device-facing HTTP base URL used for tone, error and live playback
+	// streams.
+	baseURL string
+	// voiceAssistantFeatureFlags are the flags the device reported in DeviceInfoResponse.
+	// A Gemini Live backend requires the live-session flag (256).
+	voiceAssistantFeatureFlags uint32
+	// liveMutex guards activeLive and connectionClosing. Live runs end from their own
+	// goroutines when Gemini or playback ends, and a replacement start or connection
+	// teardown must detach the old run before it can send stale events.
+	liveMutex         sync.Mutex
+	activeLive        *liveRun
+	connectionClosing bool
+}
+
+// supportsLiveSession reports whether the device firmware advertised the live-session
+// feature flag.
+func (connection *connectionState) supportsLiveSession() bool {
+	return connection.voiceAssistantFeatureFlags&uint32(api.VoiceAssistantFeature_VOICE_ASSISTANT_FEATURE_LIVE_SESSION) != 0
 }
 
 // clearHistory drops the conversation history and its timestamp.
@@ -421,6 +443,7 @@ type backendConfig struct {
 	Model        string `json:"model"`
 	SystemPrompt string `json:"system_prompt"`
 	Tools        bool   `json:"tools"`
+	Live         bool   `json:"live"`
 }
 
 // backendsFile is the JSON shape of the -backends file.
@@ -438,6 +461,7 @@ type chatBackend struct {
 	Model        string
 	SystemPrompt string
 	Tools        bool
+	Live         bool
 }
 
 // backendsConfig maps devices to their resolved backends. A device without an entry uses
@@ -459,6 +483,24 @@ func (config *backendsConfig) backendForDevice(deviceName string) *chatBackend {
 		return backend
 	}
 	return config.Default
+}
+
+// usesSoniox reports whether any device resolves to a non-Live backend. A Live-only
+// setup does not need SONIOX_API_KEY at startup; a mixed setup still does for its
+// non-Live devices.
+func (config *backendsConfig) usesSoniox() bool {
+	if config == nil {
+		return false
+	}
+	if config.Default != nil && !config.Default.Live {
+		return true
+	}
+	for _, backend := range config.Devices {
+		if !backend.Live {
+			return true
+		}
+	}
+	return false
 }
 
 // usesTools reports whether any configured backend has home tools enabled.
@@ -505,7 +547,14 @@ func loadBackends(path string) (*backendsConfig, error) {
 
 	resolved := make(map[string]*chatBackend, len(file.Backends))
 	for name, backend := range file.Backends {
-		if backend.BaseURL == "" {
+		if backend.Live {
+			if backend.BaseURL != "" {
+				parsed, err := url.Parse(backend.BaseURL)
+				if err != nil || (parsed.Scheme != "ws" && parsed.Scheme != "wss") || parsed.Host == "" {
+					return nil, fmt.Errorf("backend %q: live base_url must be a ws:// or wss:// URL", name)
+				}
+			}
+		} else if backend.BaseURL == "" {
 			return nil, fmt.Errorf("backend %q: base_url is required", name)
 		}
 		if (backend.APIKey == "") == (backend.APIKeyEnv == "") {
@@ -521,13 +570,21 @@ func loadBackends(path string) (*backendsConfig, error) {
 				return nil, fmt.Errorf("backend %q: environment variable %s is empty", name, backend.APIKeyEnv)
 			}
 		}
+		if strings.TrimSpace(apiKey) == "" {
+			return nil, fmt.Errorf("backend %q: api key is empty", name)
+		}
+		baseURL := backend.BaseURL
+		if baseURL == "" && backend.Live {
+			baseURL = geminiLiveEndpoint
+		}
 		resolved[name] = &chatBackend{
 			Name:         name,
-			BaseURL:      strings.TrimRight(backend.BaseURL, "/"),
+			BaseURL:      strings.TrimRight(baseURL, "/"),
 			APIKey:       apiKey,
 			Model:        backend.Model,
 			SystemPrompt: backend.SystemPrompt,
 			Tools:        backend.Tools,
+			Live:         backend.Live,
 		}
 	}
 
@@ -1148,6 +1205,9 @@ type pipelineState struct {
 	// transcriptChannel receives the finalized transcript text from the Soniox
 	// WebSocket reader goroutine. Buffered with capacity 1 so the goroutine never blocks.
 	transcriptChannel chan string
+	// live is the Gemini Live run for this pipeline. It is nil for recording and
+	// non-Live runs.
+	live *liveRun
 }
 
 // httpPort is the port on which the HTTP server serves TTS audio files.
@@ -1459,25 +1519,29 @@ func main() {
 			log.Printf("home tools enabled")
 		}
 
-		sonioxAPIKey = os.Getenv("SONIOX_API_KEY")
-		if sonioxAPIKey == "" {
-			log.Fatalf("SONIOX_API_KEY environment variable is required")
+		if activeBackends.usesSoniox() {
+			sonioxAPIKey = os.Getenv("SONIOX_API_KEY")
+			if sonioxAPIKey == "" {
+				log.Fatalf("SONIOX_API_KEY environment variable is required")
+			}
+			region := os.Getenv("SONIOX_REGION")
+			if region == "" {
+				region = "us"
+			}
+			sonioxVoice = os.Getenv("SONIOX_VOICE")
+			if sonioxVoice == "" {
+				sonioxVoice = "Sebastian"
+			}
+			sttHost, ttsHost, err := sonioxHosts(region)
+			if err != nil {
+				log.Fatalf("%v", err)
+			}
+			sonioxSTTEndpoint = "wss://" + sttHost + "/transcribe-websocket"
+			sonioxTTSEndpoint = "https://" + ttsHost + "/tts"
+			log.Printf("Soniox: region=%s voice=%s", region, sonioxVoice)
+		} else {
+			log.Printf("Soniox: not configured (all device backends use Gemini Live)")
 		}
-		region := os.Getenv("SONIOX_REGION")
-		if region == "" {
-			region = "us"
-		}
-		sonioxVoice = os.Getenv("SONIOX_VOICE")
-		if sonioxVoice == "" {
-			sonioxVoice = "Sebastian"
-		}
-		sttHost, ttsHost, err := sonioxHosts(region)
-		if err != nil {
-			log.Fatalf("%v", err)
-		}
-		sonioxSTTEndpoint = "wss://" + sttHost + "/transcribe-websocket"
-		sonioxTTSEndpoint = "https://" + ttsHost + "/tts"
-		log.Printf("Soniox: region=%s voice=%s", region, sonioxVoice)
 	} else {
 		if err := os.MkdirAll(recordDir, 0o755); err != nil {
 			log.Fatalf("create record directory %s: %v", recordDir, err)
@@ -1555,6 +1619,10 @@ func main() {
 	// with a chunked /tts/<device-name>.mp3 response. If HAVPE playback breaks, look here
 	// first.
 	http.HandleFunc("/tts/{file}", handleTTSAudio)
+	// /live/<token>.wav streams a Gemini Live session's continuous 24 kHz mono WAV
+	// playback. Tokens are random and single-use, and are removed when fetched or when
+	// the session ends.
+	http.HandleFunc("/live/{file}", handleLiveAudio)
 	go func() {
 		// An address without a host listens on every interface, IPv4 and IPv6 alike;
 		// binding to 0.0.0.0 would leave out the IPv6 ones.
@@ -1603,7 +1671,7 @@ func main() {
 // audio chunk arriving after the timeout is seen as audio for an inactive pipeline and
 // ignored. Recording mode uses the same vadStartSent flag, so it is covered as well.
 func endTurnIfNoAudio(writer io.Writer, pipeline *pipelineState) error {
-	if !pipeline.active || pipeline.vadStartSent || !pipeline.firstAudioTime.IsZero() {
+	if !pipeline.active || pipeline.live != nil || pipeline.vadStartSent || !pipeline.firstAudioTime.IsZero() {
 		return nil
 	}
 	elapsed := time.Since(pipeline.startTime)
@@ -1631,7 +1699,9 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 
 	// done is closed when handleConnection returns, signalling the ping goroutine to exit.
 	done := make(chan struct{})
-	defer close(done)
+	var closeDoneOnce sync.Once
+	closeDone := func() { closeDoneOnce.Do(func() { close(done) }) }
+	defer closeDone()
 
 	// lw serialises all writes to conn. The read loop and the ping goroutine both write
 	// to the same TCP connection, so without this mutex their frame bytes would interleave.
@@ -1684,7 +1754,8 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	if err := proto.Unmarshal(deviceInfoData, &deviceInfoResponse); err != nil {
 		return fmt.Errorf("unmarshal DeviceInfoResponse: %w", err)
 	}
-	log.Printf("DeviceInfoResponse: name=%q model=%q", deviceInfoResponse.GetName(), deviceInfoResponse.GetModel())
+	log.Printf("DeviceInfoResponse: name=%q model=%q voice_assistant_feature_flags=%d",
+		deviceInfoResponse.GetName(), deviceInfoResponse.GetModel(), deviceInfoResponse.GetVoiceAssistantFeatureFlags())
 
 	// deviceName is the ESPHome name from HelloResponse, used as the key that tells
 	// devices apart: it identifies this connection's pending TTS reply and the device's
@@ -1694,6 +1765,18 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	if deviceName == "" {
 		return fmt.Errorf("device reported an empty name in HelloResponse")
 	}
+	// connection exists from here on, before the rest of the handshake, because the
+	// entity list read during the handshake names the media player it keeps track of.
+	connection := &connectionState{
+		deviceName:                 deviceName,
+		backend:                    activeBackends.backendForDevice(deviceName),
+		voiceAssistantFeatureFlags: deviceInfoResponse.GetVoiceAssistantFeatureFlags(),
+	}
+	if connection.backend != nil && connection.backend.Live && !connection.supportsLiveSession() {
+		return fmt.Errorf("device %q uses Gemini Live backend %q but its firmware does not support live sessions (voice_assistant_feature_flags=%d, missing feature %d); flash the live-capable Voice PE firmware",
+			deviceName, connection.backend.Name, connection.voiceAssistantFeatureFlags,
+			uint32(api.VoiceAssistantFeature_VOICE_ASSISTANT_FEATURE_LIVE_SESSION))
+	}
 	// Another live connection with the same name would take over that device's TTS
 	// replies, so this connection is refused instead. The caller reconnects later,
 	// by which time the other connection may have gone.
@@ -1701,12 +1784,6 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 		return fmt.Errorf("device name %q is already connected, refusing this connection", deviceName)
 	}
 	defer releaseDeviceName(deviceName)
-	// connection exists from here on, before the rest of the handshake, because the
-	// entity list read during the handshake names the media player it keeps track of.
-	connection := &connectionState{
-		deviceName: deviceName,
-		backend:    activeBackends.backendForDevice(deviceName),
-	}
 
 	// The VAD detector is created per connection because it carries RNN state for the
 	// audio it has scored and therefore cannot be shared between devices. Creating it
@@ -1726,6 +1803,7 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	// JoinHostPort brackets an IPv6 local address, which pasting the pieces together
 	// with ":" would not, and leaves an IPv4 one as it is.
 	baseURL := "http://" + net.JoinHostPort(localIP, strconv.Itoa(httpPort))
+	connection.baseURL = baseURL
 	ttsURL := baseURL + "/tone.wav"
 	errorURL := baseURL + "/error.wav"
 	ttsResponseURL := baseURL + "/tts/" + url.PathEscape(deviceName) + ".mp3"
@@ -1789,6 +1867,26 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 
 	var pipeline pipelineState
 
+	// A live session and its playback URL must not outlive the connection or a replaced
+	// run. Stop the ping writer and close the device socket before tearing down the live
+	// run, so a concurrently finishing run cannot write stale events to the device.
+	defer func() {
+		closeDone()
+		conn.Close()
+		connection.liveMutex.Lock()
+		connection.connectionClosing = true
+		run := connection.activeLive
+		connection.activeLive = nil
+		connection.liveMutex.Unlock()
+		if run != nil {
+			run.cleanup()
+		}
+		if pipeline.live != nil {
+			pipeline.live.cleanup()
+		}
+	}()
+	defer closeSTTWorker(&pipeline)
+
 	// A reply the device was told to fetch but never did before the connection ended
 	// would otherwise stay open until this device's next reply replaced it.
 	defer func() { discardPendingTTSStream(deviceName, connection.publishedTTSStream) }()
@@ -1796,10 +1894,6 @@ func handleConnection(conn net.Conn, localIP string, onConnected func()) error {
 	// Conversation history belongs to the connection and must not carry over to a
 	// reconnected device, which starts a fresh conversation.
 	defer connection.clearHistory()
-
-	// The read loop can return on a device disconnect or write error while an STT worker
-	// is still dialing or streaming, so always stop it on the way out.
-	defer closeSTTWorker(&pipeline)
 
 	for {
 		messageType, data, err := readFrameWithDeadline(conn, reader)
@@ -1938,6 +2032,9 @@ type lockedWriter struct {
 func (lw *lockedWriter) Write(p []byte) (int, error) {
 	lw.mu.Lock()
 	defer lw.mu.Unlock()
+	if err := lw.conn.SetWriteDeadline(time.Now().Add(writeDeadline)); err != nil {
+		return 0, err
+	}
 	return lw.conn.Write(p)
 }
 
@@ -1980,6 +2077,13 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 
 	if !request.GetStart() {
 		log.Printf("VoiceAssistantRequest start=false: pipeline cancelled by device, resetting state")
+		if pipeline.live != nil {
+			// end() sends RUN_END only if this run is still active; a trailing start=false
+			// after the server already ended the run must not send a duplicate event.
+			pipeline.live.end(true, "")
+			*pipeline = pipelineState{}
+			return nil
+		}
 		// Stop the worker before zeroing the struct so its socket and goroutines do not
 		// outlive the run.
 		closeSTTWorker(pipeline)
@@ -1993,10 +2097,59 @@ func handleVoiceAssistantRequest(writer io.Writer, data []byte, pipeline *pipeli
 	log.Printf("VoiceAssistantRequest start=true: beginning pipeline run (wake_word=%q flags=%d)",
 		request.GetWakeWordPhrase(), request.GetFlags())
 
-	// The device can start a new run without cancelling the previous one, so stop any
-	// worker still attached to the old run before overwriting the state.
-	closeSTTWorker(pipeline)
+	if connection.backend != nil && connection.backend.Live {
+		if !connection.supportsLiveSession() {
+			log.Printf("VoiceAssistantRequest start=true for device %q: Gemini Live backend %q requires live-capable firmware (voice_assistant_feature_flags=%d)",
+				connection.deviceName, connection.backend.Name, connection.voiceAssistantFeatureFlags)
+			*pipeline = pipelineState{}
+			return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+		}
+		// The pinned Voice PE firmware sends wake_word_phrase from the local wake word
+		// action. No server path sends VoiceAssistantAnnounceRequest/start_conversation,
+		// so a start without a wake phrase is a button or remote start, not a local wake,
+		// and must not open a Live session.
+		if strings.TrimSpace(request.GetWakeWordPhrase()) == "" {
+			log.Printf("VoiceAssistantRequest start=true for device %q rejected: Gemini Live requires a local wake phrase", connection.deviceName)
+			return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+		}
+		// The device can start a new run without cancelling the previous one, so stop any
+		// worker still attached to the old run before overwriting the state. A replaced
+		// live run is detached and cleaned up without sending a stale RUN_END.
+		closeSTTWorker(pipeline)
+		if old := connection.detachActiveLive(); old != nil {
+			old.cleanup()
+		}
+		*pipeline = pipelineState{active: true, startTime: time.Now()}
+		run, err := createLiveRun(connection, writer, connection.backend, connection.deviceName)
+		if err != nil {
+			log.Printf("start Gemini Live session for device %q: %v", connection.deviceName, err)
+			*pipeline = pipelineState{}
+			return sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_END, nil)
+		}
+		connection.liveMutex.Lock()
+		connection.activeLive = run
+		connection.liveMutex.Unlock()
+		if err := sendMessage(writer, messageTypeVoiceAssistantResponse, &api.VoiceAssistantResponse{Port: 0}); err != nil {
+			run.end(false, "")
+			return err
+		}
+		if err := sendEvent(writer, api.VoiceAssistantEvent_VOICE_ASSISTANT_RUN_START, []*api.VoiceAssistantEventData{
+			{Name: "url", Value: run.url},
+			{Name: "live", Value: "1"},
+		}); err != nil {
+			run.end(false, "")
+			return err
+		}
+		pipeline.live = run
+		run.startMonitor()
+		log.Printf("Gemini Live session started for device %q backend=%s", connection.deviceName, connection.backend.Name)
+		return nil
+	}
 
+	closeSTTWorker(pipeline)
+	if old := connection.detachActiveLive(); old != nil {
+		old.cleanup()
+	}
 	*pipeline = pipelineState{
 		active:            true,
 		startTime:         time.Now(),
@@ -2243,6 +2396,34 @@ func inferVADWithContext(pipeline *pipelineState, connection *connectionState, s
 func handleVoiceAssistantAudio(writer io.Writer, data []byte, pipeline *pipelineState, connection *connectionState, ttsURL string, errorURL string, ttsResponseURL string) error {
 	if !pipeline.active {
 		log.Printf("audio chunk received but no active pipeline, ignoring")
+		return nil
+	}
+
+	if pipeline.live != nil {
+		var chunk api.VoiceAssistantAudio
+		if err := proto.Unmarshal(data, &chunk); err != nil {
+			log.Printf("unmarshal VoiceAssistantAudio: %v", err)
+			return nil
+		}
+		// Prefer the second microphone channel when the firmware provides it; it is the
+		// unprocessed tap, while data is passed through AGC.
+		pcm := chunk.GetData2()
+		usedData2 := len(pcm) > 0
+		if !usedData2 {
+			pcm = chunk.GetData()
+		}
+		if len(pcm) == 0 {
+			return nil
+		}
+		if !pipeline.vadStartSent {
+			pipeline.vadStartSent = true
+			pipeline.firstAudioTime = time.Now()
+			log.Printf("Gemini Live first audio chunk for device %q: %d bytes (data2=%t)",
+				connection.deviceName, len(pcm), usedData2)
+		}
+		if err := pipeline.live.session.sendAudio(pcm); err != nil && err != errLiveSessionClosed {
+			log.Printf("Gemini Live send audio for device %q: %v", connection.deviceName, err)
+		}
 		return nil
 	}
 
@@ -2927,6 +3108,9 @@ func (connection *connectionState) requestReply(transcript string) (string, bool
 	backend := connection.backend
 	if backend == nil {
 		return "", false, fmt.Errorf("no chat backend configured for device %q", connection.deviceName)
+	}
+	if backend.Live {
+		return "", false, fmt.Errorf("chat backend %q is a Gemini Live backend and cannot handle text replies", backend.Name)
 	}
 
 	if !connection.historyUpdatedAt.IsZero() && time.Since(connection.historyUpdatedAt) > conversationHistoryTimeout {

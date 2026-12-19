@@ -1925,6 +1925,12 @@ enum VoiceAssistantRequestFlag {
   VOICE_ASSISTANT_REQUEST_USE_WAKE_WORD = 2;
 }
 
+// Bit flags in DeviceInfoResponse.voice_assistant_feature_flags.
+enum VoiceAssistantFeature {
+  VOICE_ASSISTANT_FEATURE_NONE = 0;
+  VOICE_ASSISTANT_FEATURE_LIVE_SESSION = 256;
+}
+
 message VoiceAssistantAudioSettings {
   uint32 noise_suppression_level = 1;
   uint32 auto_gain = 2;
@@ -1992,6 +1998,7 @@ message VoiceAssistantAudio {
 
   bytes data = 1 [(pointer_to_buffer) = true];
   bool end = 2;
+  bytes data2 = 3 [(pointer_to_buffer) = true];
 }
 
 enum VoiceAssistantTimerEvent {
