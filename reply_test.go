@@ -333,6 +333,7 @@ func TestRequestReply_invalidReply(t *testing.T) {
 // TestRequestReply_replyWithOtherToolCalls verifies that a valid reply ends the turn
 // only after the other tool calls in the same response have run.
 func TestRequestReply_replyWithOtherToolCalls(t *testing.T) {
+	loadTestCatalogue(t)
 	originalHomeURL := homeCommandURL
 	t.Cleanup(func() { homeCommandURL = originalHomeURL })
 
@@ -399,6 +400,7 @@ func TestRequestReply_replyWithOtherToolCalls(t *testing.T) {
 // TestRequestReply_lastCallReplyRunsOtherTools verifies that a valid reply on the last
 // allowed model call finishes the request after running its other tool calls.
 func TestRequestReply_lastCallReplyRunsOtherTools(t *testing.T) {
+	loadTestCatalogue(t)
 	originalHomeURL := homeCommandURL
 	t.Cleanup(func() { homeCommandURL = originalHomeURL })
 
@@ -518,7 +520,7 @@ func TestRequestReply_lastCallReplyRunsOtherTools(t *testing.T) {
 	}
 	finalAutomationID := fmt.Sprintf("call_%d_automation", maxChatModelCalls)
 	finalReplyID := fmt.Sprintf("call_%d_reply", maxChatModelCalls)
-	if got := resultContents[finalAutomationID]; !strings.HasPrefix(got, "command sent: auto on") {
+	if got := resultContents[finalAutomationID]; !strings.HasPrefix(got, "command sent: automation on") {
 		t.Errorf("next turn result for %s: got %q, want command sent", finalAutomationID, got)
 	}
 	if got := resultContents[finalReplyID]; got != "replied" {

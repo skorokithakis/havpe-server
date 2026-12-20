@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ func shortcutToolCall(name string, arguments string) chatToolCall {
 
 func setupShortcutsFile(t *testing.T, content string) string {
 	t.Helper()
+	loadTestCatalogue(t)
 	originalPath, originalURL, originalShortcuts := shortcutsFilePath, homeCommandURL, shortcuts
 	t.Cleanup(func() {
 		shortcutsFilePath, homeCommandURL, shortcuts = originalPath, originalURL, originalShortcuts
@@ -94,10 +96,708 @@ func TestHomeShortcutCommand(t *testing.T) {
 	}
 }
 
+func TestValidateHomeCommandCatalogueForms(t *testing.T) {
+	loadTestCatalogue(t)
+
+	accepted := []string{
+		"kitchen light on",
+		"kitchen lights off",
+		"middle bathroom lights on",
+		"all lights off",
+		"living room light on",
+		"living room lights off",
+		"living room ceiling on",
+		"livingroom light on",
+		"livingroom lights off",
+		"living room lamp on",
+		"livingroom lamp off",
+		"office light brightness 50",
+		"office lights brightness 05",
+		"middlebathroom lights brightness ٠٥٠",
+		"livingroom lights brightness 50",
+		"living room ceiling brightness 100",
+		"middle bathroom light color FF0000",
+		"office lights color 00ff00",
+		"livingroom lights color 0.3,0.3 FF0000 0,254,254",
+		"living room ceiling color FF0000",
+		"christmas tree on",
+		"tv off",
+		"livingroom tv on",
+		"printer on",
+		"vacuum start",
+		"vacuum dock",
+		"vacuum on",
+		"vacuum off",
+		"computer wake",
+		"start zeus",
+		"automation on",
+		"office automation off",
+		"livingroom automation on",
+		"auto on",
+		"auto livingroom off",
+		"auto middlebathroom on",
+		"goodnight",
+		"building door open",
+	}
+	for _, command := range accepted {
+		if err := validateHomeCommand(command); err != nil {
+			t.Errorf("validateHomeCommand(%q): %v", command, err)
+		}
+	}
+
+	rejected := []string{
+		"printer off",
+		"bedroom projector on",
+		"living room light brightness 50",
+		"living room lights color FF0000",
+		"living room tv on",
+		"vacuum stop",
+		"living room lamp brightness 50",
+		"auto kitchen off",
+		"auto all off",
+		"auto on office",
+		"exit everything",
+		"cat feeder open",
+		"kitchen light on\n",
+		"office lights brightness 999",
+	}
+	for _, command := range rejected {
+		if err := validateHomeCommand(command); err == nil {
+			t.Errorf("validateHomeCommand(%q): expected an error", command)
+		}
+	}
+}
+
+func TestValidateHomeCommandLegacyTargets(t *testing.T) {
+	payload := `{
+      "commands": [
+        {
+          "command": "living room ceiling on|off",
+          "target": "living room ceiling",
+          "targets": ["living room ceiling"],
+          "actions": ["on", "off"],
+          "values": {"state": ["on", "off"]}
+        }
+      ]
+    }`
+	catalogue, err := parseHomeCommandCatalogue([]byte(payload))
+	if err != nil {
+		t.Fatalf("parse catalogue: %v", err)
+	}
+	original := homeCatalogue
+	homeCatalogue = catalogue
+	t.Cleanup(func() { homeCatalogue = original })
+
+	if err := validateHomeCommand("livingroom lights off"); err != nil {
+		t.Errorf("legacy livingroom ceiling command rejected: %v", err)
+	}
+	if err := validateHomeCommand("living room lamp on"); err == nil {
+		t.Error("lamp command accepted without the living room lamp form")
+	}
+	if err := validateHomeCommand("living room light on"); err == nil {
+		t.Error("spaced living room light accepted without the living room lamp form")
+	}
+}
+
+func TestShortcutsDisabledWithoutCatalogue(t *testing.T) {
+	originalCatalogue, originalURL, originalShortcuts := homeCatalogue, homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCatalogue, homeCommandURL, shortcuts = originalCatalogue, originalURL, originalShortcuts
+	})
+	homeCatalogue = nil
+
+	var homeHits, customHits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == "/custom" {
+			customHits.Add(1)
+		} else {
+			homeHits.Add(1)
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/home?token=secret"
+
+	for _, command := range []string{"kitchen light off", "livingroom lights off", "building door open", "office lights brightness 50"} {
+		if err := validateHomeCommand(command); err == nil {
+			t.Errorf("validateHomeCommand(%q) accepted without a catalogue", command)
+		}
+	}
+	for _, command := range []string{"kitchen light off", "office lights brightness ${1}"} {
+		if _, err := newHomeShortcut(`^test\W*$`, command); err == nil {
+			t.Errorf("newHomeShortcut(%q) accepted without a catalogue", command)
+		}
+	}
+
+	compiled, cleaned, err := compileShortcutPattern(`^kitchen off\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	compiledTemplate, cleanedTemplate, err := compileShortcutPattern(`^office (\d+) percent\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	templateURL, err := buildHomeCommandURL("office lights brightness ${1}")
+	if err != nil {
+		t.Fatalf("buildHomeCommandURL: %v", err)
+	}
+	staticURL, err := buildHomeCommandURL("kitchen light off")
+	if err != nil {
+		t.Fatalf("buildHomeCommandURL: %v", err)
+	}
+	tests := []struct {
+		pattern    *regexp.Regexp
+		rawPattern string
+		transcript string
+		url        string
+	}{
+		{compiled, cleaned, "kitchen off.", staticURL},
+		{compiledTemplate, cleanedTemplate, "office 50 percent.", templateURL},
+	}
+	for _, test := range tests {
+		shortcuts = []shortcut{{Pattern: test.pattern, rawPattern: test.rawPattern, URL: test.url}}
+		matched, err := tryShortcut(test.transcript)
+		if !matched || err == nil {
+			t.Errorf("tryShortcut without catalogue: got matched=%t err=%v, want matched with error", matched, err)
+		}
+	}
+	if homeHits.Load() != 0 {
+		t.Errorf("home commands sent without catalogue: got %d, want 0", homeHits.Load())
+	}
+
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + "/custom"}}
+	matched, err := tryShortcut("kitchen off.")
+	if !matched || err != nil {
+		t.Fatalf("custom shortcut without catalogue: got matched=%t err=%v", matched, err)
+	}
+	if customHits.Load() != 1 {
+		t.Errorf("custom shortcut hits without catalogue: got %d, want 1", customHits.Load())
+	}
+}
+
+func TestTryShortcutRejectsHomeCommandBypassVariants(t *testing.T) {
+	loadTestCatalogue(t)
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+	originalLogWriter := log.Writer()
+	var logBuffer bytes.Buffer
+	log.SetOutput(&logBuffer)
+	t.Cleanup(func() { log.SetOutput(originalLogWriter) })
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token?token=secret"
+
+	compiled, cleaned, err := compileShortcutPattern(`^run\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	compiledTemplate, cleanedTemplate, err := compileShortcutPattern(`^office (\d+) percent\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	invalidURLs := []struct {
+		pattern    *regexp.Regexp
+		rawPattern string
+		transcript string
+		url        string
+	}{
+		{compiled, cleaned, "run", homeCommandURL + "&command=printer+off&extra=1"},
+		{compiled, cleaned, "run", homeCommandURL + "&command=printer+off&command=tv+on"},
+		{compiled, cleaned, "run", homeCommandURL + "&command=printer+off#frag"},
+		{
+			compiledTemplate, cleanedTemplate, "office 999 percent",
+			server.URL + "/secret-token?token=secret&extra=1&command=office+lights+brightness+${1}",
+		},
+	}
+	for _, test := range invalidURLs {
+		shortcuts = []shortcut{{Pattern: test.pattern, rawPattern: test.rawPattern, URL: test.url}}
+		matched, err := tryShortcut(test.transcript)
+		if !matched || err == nil {
+			t.Errorf("tryShortcut(%q): got matched=%t err=%v, want matched with error", test.url, matched, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("invalid home command bypass variants were POSTed: hits=%d", hits.Load())
+	}
+	if strings.Contains(logBuffer.String(), "secret-token") || strings.Contains(logBuffer.String(), "printer off") {
+		t.Errorf("bypass rejection leaked a secret or command: %s", logBuffer.String())
+	}
+
+	shortcuts = []shortcut{{
+		Pattern: compiled, rawPattern: cleaned,
+		URL: server.URL + "/secret-token?token=secret&extra=1&command=kitchen+light+on",
+	}}
+	matched, err := tryShortcut("run")
+	if !matched || err != nil {
+		t.Fatalf("valid same-endpoint custom shortcut: got matched=%t err=%v", matched, err)
+	}
+	if hits.Load() != 1 {
+		t.Errorf("valid same-endpoint custom shortcut hits: got %d, want 1", hits.Load())
+	}
+}
+
+func TestHomeShortcutCommandNormalizesEndpoint(t *testing.T) {
+	originalURL := homeCommandURL
+	t.Cleanup(func() { homeCommandURL = originalURL })
+	homeCommandURL = "http://Example.COM:80/hook/?token=secret"
+
+	tests := []struct {
+		url         string
+		wantCommand string
+		want        bool
+	}{
+		{
+			url:         "http://example.com/hook/?token=secret&command=kitchen+light+on",
+			wantCommand: "kitchen light on",
+			want:        true,
+		},
+		{
+			url:         "http://EXAMPLE.com:80/hook/?token=secret&command=office+light+off",
+			wantCommand: "office light off",
+			want:        true,
+		},
+		{
+			url: "http://example.com/%68ook/?token=secret&command=middle+bathroom+light+off",
+		},
+		{
+			url: "http://example.com/%68ook?token=secret&command=kitchen+light+on",
+		},
+		{
+			url: "http://example.com/hook?token=secret&command=kitchen+light+on",
+		},
+		{
+			url: "http://example.com/a/../hook/?token=secret&command=office+light+off",
+		},
+		{
+			url: "http://example.com:81/hook/?token=secret&command=kitchen+light+on",
+		},
+		{
+			url: "https://example.com/hook/?token=secret&command=kitchen+light+on",
+		},
+		{
+			url: "http://example.com/other?token=secret&command=kitchen+light+on",
+		},
+	}
+	for _, test := range tests {
+		command, ok := homeShortcutCommand(test.url)
+		if ok != test.want || command != test.wantCommand {
+			t.Errorf("homeShortcutCommand(%q): got (%q, %t), want (%q, %t)",
+				test.url, command, ok, test.wantCommand, test.want)
+		}
+	}
+
+	homeCommandURL = "http://user:pass@example.com:80/hook/?token=secret"
+	authTests := []struct {
+		url  string
+		want bool
+	}{
+		{"http://user:pass@EXAMPLE.com/hook/?token=secret&command=kitchen+light+on", true},
+		{"http://user:other@example.com/hook/?token=secret&command=kitchen+light+on", false},
+		{"http://example.com/hook/?token=secret&command=kitchen+light+on", false},
+	}
+	for _, test := range authTests {
+		if _, ok := homeShortcutCommand(test.url); ok != test.want {
+			t.Errorf("homeShortcutCommand(%q) auth match: got %t, want %t", test.url, ok, test.want)
+		}
+	}
+}
+
+func TestHomeCommandQueryShortcutsBlockedWithoutHomeURL(t *testing.T) {
+	originalURL, originalShortcuts, originalPassword := homeCommandURL, shortcuts, apiPassword
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts, apiPassword = originalURL, originalShortcuts, originalPassword
+	})
+	homeCommandURL = ""
+	apiPassword = "test-password"
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	compiled, cleaned, err := compileShortcutPattern(`^run\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	compiledTemplate, cleanedTemplate, err := compileShortcutPattern(`^office (\d+) percent\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	blocked := []struct {
+		pattern    *regexp.Regexp
+		rawPattern string
+		transcript string
+		url        string
+	}{
+		{compiled, cleaned, "run", server.URL + "/hook?command=printer+off"},
+		{compiled, cleaned, "run", server.URL + "/hook?extra=1&%63ommand=printer+off"},
+		{
+			compiledTemplate, cleanedTemplate, "office 50 percent",
+			server.URL + "/hook?command=office+lights+brightness+${1}",
+		},
+	}
+	for _, test := range blocked {
+		shortcuts = []shortcut{{Pattern: test.pattern, rawPattern: test.rawPattern, URL: test.url}}
+		matched, err := tryShortcut(test.transcript)
+		if !matched || err == nil {
+			t.Errorf("tryShortcut without HOME_COMMAND_URL (%q): got matched=%t err=%v, want matched with error", test.url, matched, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Errorf("command-query shortcuts POSTed without HOME_COMMAND_URL: hits=%d", hits.Load())
+	}
+
+	for _, allowedURL := range []string{
+		server.URL + "/hook?foo=bar",
+		server.URL + "/hook?note=command",
+	} {
+		shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: allowedURL}}
+		matched, err := tryShortcut("run")
+		if !matched || err != nil {
+			t.Fatalf("custom webhook without command query (%q): got matched=%t err=%v", allowedURL, matched, err)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Errorf("allowed custom webhook hits: got %d, want 2", hits.Load())
+	}
+
+	path := setupShortcutsFile(t, "[]\n")
+	request := func(body string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/shortcuts", strings.NewReader(body))
+		req.SetBasicAuth("", apiPassword)
+		handlePostShortcuts(recorder, req)
+		return recorder
+	}
+	pair := func(regex string, url string) string {
+		data, err := json.Marshal([2]string{regex, url})
+		if err != nil {
+			t.Fatalf("marshal pair: %v", err)
+		}
+		return string(data)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read shortcuts file: %v", err)
+	}
+	if recorder := request(pair(`^blocked$`, server.URL+"/hook?command=printer+off")); recorder.Code != http.StatusBadRequest {
+		t.Errorf("POST command-query shortcut without HOME_COMMAND_URL: got %d, want 400", recorder.Code)
+	}
+	if after, err := os.ReadFile(path); err != nil || !bytes.Equal(before, after) {
+		t.Errorf("rejected POST modified shortcuts file: %v", err)
+	}
+	if recorder := request(pair(`^allowed$`, server.URL+"/hook?foo=bar")); recorder.Code != http.StatusCreated {
+		t.Errorf("POST custom webhook without command query: got %d, want 201", recorder.Code)
+	}
+}
+
+func TestShortcutEquivalentEscapedPathUsesCustomValidationWithoutRewrite(t *testing.T) {
+	loadTestCatalogue(t)
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+
+	type receivedRequest struct {
+		escapedPath string
+		command     string
+	}
+	requests := make(chan receivedRequest, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- receivedRequest{
+			escapedPath: request.URL.EscapedPath(),
+			command:     request.URL.Query().Get("command"),
+		}
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/hook?token=secret"
+
+	compiled, cleaned, err := compileShortcutPattern(`^run\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+
+	validURL := server.URL + "/%68ook?token=secret&command=kitchen+light+on"
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: validURL}}
+	matched, err := tryShortcut("run")
+	if !matched || err != nil {
+		t.Fatalf("valid equivalent escaped path: got matched=%t err=%v", matched, err)
+	}
+	got := <-requests
+	if got.escapedPath != "/%68ook" || got.command != "kitchen light on" {
+		t.Errorf("received request: got escaped path %q command %q, want /%%68ook and kitchen light on", got.escapedPath, got.command)
+	}
+
+	invalidURL := server.URL + "/%68ook?token=secret&command=printer+off"
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: invalidURL}}
+	matched, err = tryShortcut("run")
+	if !matched || err == nil {
+		t.Fatalf("invalid equivalent escaped path: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	select {
+	case request := <-requests:
+		t.Errorf("invalid equivalent escaped path was POSTed: %+v", request)
+	default:
+	}
+}
+
+func TestShortcutRedirectDestinationsAreGuarded(t *testing.T) {
+	loadTestCatalogue(t)
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+
+	compiled, cleaned, err := compileShortcutPattern(`^run\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	var invalidHits, validHits, unrelatedHits atomic.Int32
+	var validMethod string
+	var validCommand string
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch request.URL.Path {
+		case "/start307", "/start308", "/start302":
+			status := http.StatusTemporaryRedirect
+			if request.URL.Path == "/start308" {
+				status = http.StatusPermanentRedirect
+			} else if request.URL.Path == "/start302" {
+				status = http.StatusFound
+			}
+			http.Redirect(writer, request, server.URL+"/secret-token?token=secret&command=printer+off", status)
+		case "/secret-token":
+			if request.URL.Query().Get("command") == "printer off" {
+				invalidHits.Add(1)
+			} else {
+				validHits.Add(1)
+				validMethod = request.Method
+				validCommand = request.URL.Query().Get("command")
+			}
+			writer.WriteHeader(http.StatusOK)
+		case "/start-valid":
+			http.Redirect(writer, request, server.URL+"/secret-token?token=secret&command=kitchen+light+on", http.StatusTemporaryRedirect)
+		case "/unrelated":
+			http.Redirect(writer, request, server.URL+"/final?foo=bar", http.StatusTemporaryRedirect)
+		case "/final":
+			unrelatedHits.Add(1)
+			writer.WriteHeader(http.StatusOK)
+		case "/loop":
+			http.Redirect(writer, request, server.URL+"/loop", http.StatusTemporaryRedirect)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token?token=secret"
+
+	for _, path := range []string{"/start307", "/start308", "/start302"} {
+		shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + path}}
+		matched, err := tryShortcut("run")
+		if !matched || err == nil {
+			t.Errorf("redirect %s: got matched=%t err=%v, want matched with error", path, matched, err)
+		}
+	}
+	if invalidHits.Load() != 0 {
+		t.Errorf("invalid redirect destinations reached: hits=%d", invalidHits.Load())
+	}
+
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + "/start-valid"}}
+	matched, err := tryShortcut("run")
+	if !matched || err != nil {
+		t.Fatalf("valid redirect: got matched=%t err=%v", matched, err)
+	}
+	if validHits.Load() != 1 || validMethod != http.MethodPost || validCommand != "kitchen light on" {
+		t.Errorf("valid redirect: hits=%d method=%s command=%q", validHits.Load(), validMethod, validCommand)
+	}
+
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + "/unrelated"}}
+	matched, err = tryShortcut("run")
+	if !matched || err != nil {
+		t.Fatalf("unrelated redirect: got matched=%t err=%v", matched, err)
+	}
+	if unrelatedHits.Load() != 1 {
+		t.Errorf("unrelated redirect hits: got %d, want 1", unrelatedHits.Load())
+	}
+
+	var loopHits atomic.Int32
+	var loopServer *httptest.Server
+	loopServer = httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		loopHits.Add(1)
+		http.Redirect(writer, request, loopServer.URL+"/loop", http.StatusTemporaryRedirect)
+	}))
+	defer loopServer.Close()
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: loopServer.URL + "/loop"}}
+	matched, err = tryShortcut("run")
+	if !matched || err == nil {
+		t.Fatalf("redirect loop: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	if loopHits.Load() != 10 {
+		t.Errorf("redirect loop hits: got %d, want 10", loopHits.Load())
+	}
+
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + "/unrelated"}}
+	homeCommandURL = ""
+	matched, err = tryShortcut("run")
+	if !matched || err != nil {
+		t.Fatalf("unrelated redirect without HOME_COMMAND_URL: got matched=%t err=%v", matched, err)
+	}
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: server.URL + "/start307"}}
+	matched, err = tryShortcut("run")
+	if !matched || err == nil {
+		t.Errorf("command redirect without HOME_COMMAND_URL: got matched=%t err=%v, want matched with error", matched, err)
+	}
+}
+
+func TestShortcutAPIValidatesRecognizedHomeQueries(t *testing.T) {
+	originalURL, originalPassword := homeCommandURL, apiPassword
+	t.Cleanup(func() {
+		homeCommandURL, apiPassword = originalURL, originalPassword
+	})
+	homeCommandURL = "https://gweet.example/hook?token=secret"
+	apiPassword = "test-password"
+
+	request := func(method string, index int, body string) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(method, "/shortcuts", strings.NewReader(body))
+		req.SetBasicAuth("", apiPassword)
+		switch method {
+		case http.MethodPost:
+			handlePostShortcuts(recorder, req)
+		case http.MethodPut:
+			handlePutShortcut(recorder, req, index)
+		default:
+			t.Fatalf("unexpected method %s", method)
+		}
+		return recorder
+	}
+	pairBody := func(regex string, shortcutURL string) string {
+		data, err := json.Marshal([2]string{regex, shortcutURL})
+		if err != nil {
+			t.Fatalf("marshal pair: %v", err)
+		}
+		return string(data)
+	}
+
+	t.Run("create", func(t *testing.T) {
+		path := setupShortcutsFile(t, "[]\n")
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read shortcuts file: %v", err)
+		}
+		invalidURLs := []string{}
+		printerOff, err := buildHomeCommandURL("printer off")
+		if err != nil {
+			t.Fatalf("buildHomeCommandURL: %v", err)
+		}
+		invalidURLs = append(invalidURLs,
+			printerOff,
+			printerOff+"&extra=1",
+			"https://gweet.example/%68ook?token=secret&command=printer+off",
+		)
+		template, err := buildHomeCommandURL("office lights brightness ${1}")
+		if err != nil {
+			t.Fatalf("buildHomeCommandURL: %v", err)
+		}
+		invalidURLs = append(invalidURLs, template)
+		for _, invalidURL := range invalidURLs {
+			recorder := request(http.MethodPost, 0, pairBody(`^test$`, invalidURL))
+			if recorder.Code != http.StatusBadRequest {
+				t.Errorf("POST invalid home command %q: got %d, want 400", invalidURL, recorder.Code)
+			}
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read shortcuts file: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("failed POST modified the shortcuts file")
+		}
+
+		validTemplate, err := buildHomeCommandURL("office lights brightness ${1}")
+		if err != nil {
+			t.Fatalf("buildHomeCommandURL: %v", err)
+		}
+		recorder := request(http.MethodPost, 0, pairBody(`^office (\d+) percent\W*$`, validTemplate))
+		if recorder.Code != http.StatusCreated {
+			t.Errorf("POST valid template: got %d, want 201: %s", recorder.Code, recorder.Body.String())
+		}
+		encodedURL := "https://gweet.example/%68ook?token=secret&command=kitchen+light+on"
+		recorder = request(http.MethodPost, 0, pairBody(`^encoded$`, encodedURL))
+		if recorder.Code != http.StatusCreated {
+			t.Errorf("POST equivalent encoded path: got %d, want 201: %s", recorder.Code, recorder.Body.String())
+		}
+		loaded, err := loadShortcuts(path)
+		if err != nil {
+			t.Fatalf("load shortcuts: %v", err)
+		}
+		foundEncoded := false
+		for _, entry := range loaded {
+			if entry.URL == encodedURL {
+				foundEncoded = true
+			}
+		}
+		if !foundEncoded {
+			t.Errorf("stored shortcut destination was rewritten: %+v", loaded)
+		}
+
+		custom := request(http.MethodPost, 0, pairBody(`^custom$`, "http://custom.example/hook"))
+		if custom.Code != http.StatusCreated {
+			t.Errorf("POST custom shortcut: got %d, want 201", custom.Code)
+		}
+	})
+
+	t.Run("update", func(t *testing.T) {
+		existing, err := buildHomeCommandURL("kitchen light on")
+		if err != nil {
+			t.Fatalf("buildHomeCommandURL: %v", err)
+		}
+		initial, err := json.Marshal([][2]string{{`^old$`, existing}})
+		if err != nil {
+			t.Fatalf("marshal initial shortcuts: %v", err)
+		}
+		path := setupShortcutsFile(t, string(initial))
+		before, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read shortcuts file: %v", err)
+		}
+		printerOff, err := buildHomeCommandURL("printer off")
+		if err != nil {
+			t.Fatalf("buildHomeCommandURL: %v", err)
+		}
+		recorder := request(http.MethodPut, 0, pairBody(`^new$`, printerOff))
+		if recorder.Code != http.StatusBadRequest {
+			t.Errorf("PUT invalid home command: got %d, want 400", recorder.Code)
+		}
+		after, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read shortcuts file: %v", err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Errorf("failed PUT modified the shortcuts file")
+		}
+		recorder = request(http.MethodPut, 0, pairBody(`^new$`, "http://custom.example/hook"))
+		if recorder.Code != http.StatusOK {
+			t.Errorf("PUT custom shortcut: got %d, want 200: %s", recorder.Code, recorder.Body.String())
+		}
+	})
+}
+
 // TestShortcutTools_createAndMatchWithoutBackend covers the full acceptance flow: the
 // model creates a shortcut through a tool call, and the next matching utterance POSTs
 // the home command without calling the backend again.
 func TestShortcutTools_createAndMatchWithoutBackend(t *testing.T) {
+	loadTestCatalogue(t)
 	originalLogWriter := log.Writer()
 	var logBuffer bytes.Buffer
 	log.SetOutput(&logBuffer)
@@ -344,6 +1044,7 @@ func TestShortcutTools_validationAndCustomGuards(t *testing.T) {
 // TestNewHomeShortcut_automationCommands verifies that shortcuts accept the plain and
 // per-room automation command forms while rejecting rooms brain2 has no automation for.
 func TestNewHomeShortcut_automationCommands(t *testing.T) {
+	loadTestCatalogue(t)
 	originalURL := homeCommandURL
 	t.Cleanup(func() { homeCommandURL = originalURL })
 	homeCommandURL = "http://home.example/secret-token"
@@ -562,6 +1263,7 @@ func TestTryShortcut_expandsQueryPlaceholders(t *testing.T) {
 // commands round-trip through the stored URL, expand at match time, and that an
 // expansion which is not a valid home command is rejected without any POST.
 func TestTryShortcut_homeCommandExpansionAndValidation(t *testing.T) {
+	loadTestCatalogue(t)
 	originalURL, originalShortcuts := homeCommandURL, shortcuts
 	t.Cleanup(func() {
 		homeCommandURL, shortcuts = originalURL, originalShortcuts
@@ -631,6 +1333,7 @@ func TestTryShortcut_homeCommandExpansionAndValidation(t *testing.T) {
 // value of HOME_COMMAND_URL is not expanded or used to classify the shortcut, so an
 // expanded command that fails validation is still rejected without any POST.
 func TestTryShortcut_homeCommandWithDollarInBaseQuery(t *testing.T) {
+	loadTestCatalogue(t)
 	originalURL, originalShortcuts := homeCommandURL, shortcuts
 	t.Cleanup(func() {
 		homeCommandURL, shortcuts = originalURL, originalShortcuts
@@ -692,6 +1395,7 @@ func TestTryShortcut_homeCommandWithDollarInBaseQuery(t *testing.T) {
 // whose URL only becomes a home URL after expansion still has its command validated,
 // and that an invalid command is rejected without any POST.
 func TestTryShortcut_customURLBecomingHomeURLIsValidated(t *testing.T) {
+	loadTestCatalogue(t)
 	originalURL, originalShortcuts := homeCommandURL, shortcuts
 	t.Cleanup(func() {
 		homeCommandURL, shortcuts = originalURL, originalShortcuts
@@ -742,19 +1446,21 @@ func TestEnabledToolDefinitions_shortcutsOnlyWhenSet(t *testing.T) {
 	t.Cleanup(func() { shortcutsFilePath = originalPath })
 
 	shortcutsFilePath = ""
-	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions)+1 {
-		t.Errorf("without -shortcuts: got %d tools, want %d", got, len(homeToolDefinitions)+1)
+	homeTools := homeToolDefinitions()
+	if got := len(enabledToolDefinitions()); got != len(homeTools)+1 {
+		t.Errorf("without -shortcuts: got %d tools, want %d", got, len(homeTools)+1)
 	}
 	shortcutsFilePath = "shortcuts.json"
-	if got := len(enabledToolDefinitions()); got != len(homeToolDefinitions)+1+len(shortcutToolDefinitions) {
+	if got := len(enabledToolDefinitions()); got != len(homeTools)+1+len(shortcutToolDefinitions) {
 		t.Errorf("with -shortcuts: got %d tools, want %d",
-			got, len(homeToolDefinitions)+1+len(shortcutToolDefinitions))
+			got, len(homeTools)+1+len(shortcutToolDefinitions))
 	}
 }
 
 // TestTryShortcut_neverLeaksURL verifies that shortcut match logs and returned errors
 // never contain the shortcut URL for either home or custom shortcuts.
 func TestTryShortcut_neverLeaksURL(t *testing.T) {
+	loadTestCatalogue(t)
 	originalURL, originalShortcuts := homeCommandURL, shortcuts
 	t.Cleanup(func() {
 		homeCommandURL, shortcuts = originalURL, originalShortcuts

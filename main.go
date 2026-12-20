@@ -388,8 +388,21 @@ func discardPendingTTSStream(deviceName string, stream io.ReadCloser) {
 }
 
 // shortcutClient is used for shortcut webhooks. Shortcuts hit local services that answer
-// quickly, so 10 seconds only catches a service that is down or hung.
-var shortcutClient = &http.Client{Timeout: 10 * time.Second}
+// quickly, so 10 seconds only catches a service that is down or hung. Redirect
+// destinations run through the home command guard and the default ten-redirect limit is
+// retained.
+var shortcutClient = &http.Client{
+	Timeout: 10 * time.Second,
+	CheckRedirect: func(request *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if err := validateShortcutRequestURL(request.URL.String()); err != nil {
+			return fmt.Errorf("redirect destination is not allowed")
+		}
+		return nil
+	},
+}
 
 // ttsClient limits only the wait for the TTS response headers. A total timeout
 // (http.Client.Timeout) would also cover reading the body, which would cut off long
@@ -617,8 +630,9 @@ func loadBackends(path string) (*backendsConfig, error) {
 // never call main().
 var activeBackends *backendsConfig
 
-// homeCommandURL is the secret URL home tool commands are POSTed to. It is required only
-// when a backend has tools enabled, and must never be logged.
+// homeCommandURL is the secret URL home tool commands are POSTed to. It is read at
+// startup even when no backend has tools enabled so stored home shortcuts stay
+// protected, and must never be logged.
 var homeCommandURL string
 
 // homeCommandClient sends home tool commands to Gweet. It only waits for Gweet to accept
@@ -811,6 +825,10 @@ func handlePostShortcuts(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid regex: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	if err := validateShortcutHomeQueries(compiled, pair[1]); err != nil {
+		http.Error(w, "invalid command: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 
 	shortcutsMutex.Lock()
 	loaded, err := loadShortcuts(shortcutsFilePath)
@@ -863,6 +881,10 @@ func handlePutShortcut(w http.ResponseWriter, r *http.Request, index int) {
 	compiled, cleaned, err := compileShortcutPattern(pair[0])
 	if err != nil {
 		http.Error(w, "invalid regex: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateShortcutHomeQueries(compiled, pair[1]); err != nil {
+		http.Error(w, "invalid command: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 
@@ -1113,6 +1135,10 @@ func tryShortcut(transcript string) (bool, error) {
 			continue
 		}
 		statusShortcutMatches.Add(1)
+		if homeCommandURL == "" && shortcutHasCommandQuery(shortcut.URL) {
+			log.Printf("shortcut %q cannot send a home command: HOME_COMMAND_URL is not configured", shortcut.Pattern)
+			return true, fmt.Errorf("shortcut %q cannot send a home command: HOME_COMMAND_URL is not configured", shortcut.Pattern)
+		}
 		var requestURL string
 		if commandTemplate, ok := homeShortcutCommand(shortcut.URL); ok {
 			expandedCommand := string(shortcut.Pattern.ExpandString(nil, commandTemplate, transcript, match))
@@ -1129,11 +1155,9 @@ func tryShortcut(transcript string) (bool, error) {
 		} else {
 			log.Printf("shortcut matched %q -> custom shortcut", shortcut.Pattern)
 			requestURL = expandCustomShortcutURL(shortcut.Pattern, transcript, match, shortcut.URL)
-			if command, ok := homeShortcutCommand(requestURL); ok {
-				if err := validateHomeCommand(command); err != nil {
-					log.Printf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
-					return true, fmt.Errorf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
-				}
+			if err := validateShortcutRequestURL(requestURL); err != nil {
+				log.Printf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
+				return true, fmt.Errorf("shortcut %q expanded to an invalid home command", shortcut.Pattern)
 			}
 		}
 		response, err := shortcutClient.Post(requestURL, "", nil)
@@ -1512,7 +1536,8 @@ func main() {
 	// region and voice are configured, even when the service using them is off. Only
 	// their presence is kept, never the secret values.
 	statusSonioxAPIKeySet = os.Getenv("SONIOX_API_KEY") != ""
-	statusHomeCommandURLSet = os.Getenv("HOME_COMMAND_URL") != ""
+	homeCommandURL = os.Getenv("HOME_COMMAND_URL")
+	statusHomeCommandURLSet = homeCommandURL != ""
 	statusSonioxRegion = os.Getenv("SONIOX_REGION")
 	if statusSonioxRegion == "" {
 		statusSonioxRegion = "us"
@@ -1520,6 +1545,23 @@ func main() {
 	statusSonioxVoice = os.Getenv("SONIOX_VOICE")
 	if statusSonioxVoice == "" {
 		statusSonioxVoice = "Sebastian"
+	}
+
+	catalogueURL := os.Getenv("HOME_COMMAND_CATALOGUE_URL")
+	if catalogueURL == "" {
+		catalogueURL = defaultHomeCommandCatalogueURL
+	}
+	loadedCatalogue, err := loadHomeCommandCatalogue(catalogueURL)
+	if err != nil {
+		log.Printf("home command catalogue unavailable: %v; home commands disabled", err)
+		homeCatalogue = nil
+	} else {
+		homeCatalogue = loadedCatalogue
+		log.Printf("loaded home command catalogue (%d forms)", len(homeCatalogue.Commands))
+	}
+	if homeCommandURL == "" {
+		log.Printf("HOME_COMMAND_URL is not set; home commands disabled")
+		homeCatalogue = nil
 	}
 
 	// In recording mode the Soniox credentials and chat backends are unused, so we skip
@@ -1535,11 +1577,11 @@ func main() {
 		activeBackends = loadedBackends
 		log.Printf("loaded chat backends from %s (default=%s)", backendsFilePath, activeBackends.Default.Name)
 		if activeBackends.usesTools() {
-			homeCommandURL = os.Getenv("HOME_COMMAND_URL")
-			if homeCommandURL == "" {
-				log.Fatalf("HOME_COMMAND_URL environment variable is required when a backend has tools enabled")
+			if homeCatalogue != nil {
+				log.Printf("home tools enabled")
+			} else {
+				log.Printf("home tools disabled")
 			}
-			log.Printf("home tools enabled")
 			symphonyBaseURL = os.Getenv("SYMPHONY_BASE_URL")
 			symphonyAPIToken = os.Getenv("SYMPHONY_API_TOKEN")
 			if symphonyConfigured() {
@@ -2821,38 +2863,82 @@ type sonioxContext struct {
 	Terms   []string                   `json:"terms"`
 }
 
-// sonioxHomeContext steers transcription of home voice commands. It must stay in sync with
-// the home tool definitions added in a later ticket, because Soniox is told to expect the
-// tools' device names and actions. The last sentence of Text is needed because some
-// devices are configured with a general assistant backend, so the context must not push
-// general questions toward home commands.
-var sonioxHomeContext = sonioxContext{
-	General: []sonioxContextGeneralItem{
-		{Key: "domain", Value: "home automation voice assistant"},
-		{Key: "rooms", Value: "bedroom, living room, office, hallway, kitchen, middle bathroom"},
-	},
-	Text: "Short spoken commands to a home voice assistant: turning lights on and off, dimming lights to a percentage, turning the living room lamp, the living room TV, the bedroom projector, the christmas tree and the robot vacuum on or off, turning home automation on or off in a room, opening the building door, and changing the speaker volume. The speaker sometimes asks general questions too.",
-	Terms: []string{
-		"living room lamp",
-		"bedroom projector",
-		"christmas tree",
-		"vacuum",
-		"brightness",
-		"building door",
-	},
-}
+// sonioxHomeContext steers transcription of home voice commands. It is derived from
+// the loaded catalogue so it only mentions controls that are actually available. The
+// last sentence of Text is needed because some devices are configured with a general
+// assistant backend, so the context must not push general questions toward home
+// commands.
+func sonioxHomeContext() sonioxContext {
+	context := sonioxContext{
+		General: []sonioxContextGeneralItem{
+			{Key: "domain", Value: "home automation voice assistant"},
+		},
+	}
+	if homeCatalogue == nil {
+		context.Text = "Changing the speaker volume. The speaker sometimes asks general questions too."
+		return context
+	}
 
-// Home tool enum values. Keep these and the commands in homeToolCommand in sync with
-// brain2's gweet @action regexes and with sonioxHomeContext. automationRooms matches
-// brain2's auto (livingroom|office|bedroom|hallway|middlebathroom) (on|off) regex exactly:
-// all uses the bare "auto {state}" form, while a single room uses "auto {room} {state}".
-var (
-	allLightRooms   = []string{"bedroom", "livingroom", "office", "hallway", "kitchen", "all"}
-	lightRooms      = []string{"bedroom", "livingroom", "office", "hallway", "kitchen"}
-	automationRooms = []string{"livingroom", "office", "bedroom", "hallway", "middlebathroom", "all"}
-	onOffStates     = []string{"on", "off"}
-	homeDevices     = []string{"livingroom lamp", "livingroom tv", "bedroom projector", "christmas tree", "vacuum"}
-)
+	terms := []string{}
+	rooms := []string{}
+	if command, ok := homeCatalogue.command(formRoomLightPower); ok {
+		rooms = append(rooms, command.Values.Room...)
+	}
+	if len(rooms) > 0 {
+		context.General = append(context.General, sonioxContextGeneralItem{
+			Key: "rooms", Value: strings.Join(rooms, ", "),
+		})
+	}
+	if _, ok := homeCatalogue.command(formLivingRoomCeilingPower); ok {
+		terms = appendUnique(terms, "living room ceiling")
+	}
+
+	capabilities := []string{}
+	hasLights := false
+	for _, form := range []string{
+		formRoomLightPower, formRoomLightBrightness, formRoomLightColor,
+		formLivingRoomCeilingPower, formLivingRoomCeilingBrightness, formLivingRoomCeilingColor,
+		formAllLightsPower,
+	} {
+		if _, ok := homeCatalogue.command(form); ok {
+			hasLights = true
+			break
+		}
+	}
+	if hasLights {
+		capabilities = append(capabilities, "controlling lights")
+		terms = appendUnique(terms, "brightness", "color")
+	}
+	deviceActions := homeDeviceActions(homeCatalogue)
+	if len(deviceActions) > 0 {
+		capabilities = append(capabilities, "controlling home devices")
+		for _, form := range []string{formChristmasTreePower, formTVPower, formPrinterPower, formVacuumAction} {
+			if _, ok := homeCatalogue.command(form); ok {
+				terms = appendUnique(terms, strings.Join(strings.Fields(form)[:len(strings.Fields(form))-1], " "))
+			}
+		}
+	}
+	if _, ok := homeCatalogue.command(formGlobalAutomation); ok {
+		capabilities = append(capabilities, "turning home automation on or off")
+		terms = appendUnique(terms, "automation")
+	} else if _, ok := homeCatalogue.command(formRoomAutomation); ok {
+		capabilities = append(capabilities, "turning room automation on or off")
+		terms = appendUnique(terms, "automation")
+	}
+	if _, ok := homeCatalogue.command(formComputerWake); ok {
+		capabilities = append(capabilities, "waking the computer")
+	}
+	if _, ok := homeCatalogue.command(formGoodnight); ok {
+		capabilities = append(capabilities, "saying goodnight")
+	}
+	capabilities = append(capabilities, "opening the building door", "changing the speaker volume")
+	terms = appendUnique(terms, "building door")
+
+	context.Text = "Short spoken commands to a home voice assistant: " +
+		strings.Join(capabilities, ", ") + ". The speaker sometimes asks general questions too."
+	context.Terms = terms
+	return context
+}
 
 type chatToolDefinition struct {
 	Type     string           `json:"type"`
@@ -2879,55 +2965,186 @@ type chatToolProperty struct {
 	Maximum     *int     `json:"maximum,omitempty"`
 }
 
-// homeToolDefinitions are the function tools offered to backends with tools enabled. The
-// enum values are fixed here so the model cannot invent rooms, devices or states.
-var homeToolDefinitions = []chatToolDefinition{
-	{
+// homeToolDefinitions derives the home tools from the loaded catalogue. A disabled
+// catalogue produces no home tools at all, including the building door exception.
+func homeToolDefinitions() []chatToolDefinition {
+	if homeCatalogue == nil {
+		return nil
+	}
+	var definitions []chatToolDefinition
+	if definition, ok := homeLightPowerToolDefinition(homeCatalogue); ok {
+		definitions = append(definitions, definition)
+	}
+	if definition, ok := homeLightBrightnessToolDefinition(homeCatalogue); ok {
+		definitions = append(definitions, definition)
+	}
+	if definition, ok := homeLightColorToolDefinition(homeCatalogue); ok {
+		definitions = append(definitions, definition)
+	}
+	if definition, ok := homeDeviceToolDefinition(homeCatalogue); ok {
+		definitions = append(definitions, definition)
+	}
+	if definition, ok := homeAutomationToolDefinition(homeCatalogue); ok {
+		definitions = append(definitions, definition)
+	}
+	if _, ok := homeCatalogue.command(formComputerWake); ok {
+		definitions = append(definitions, homeNoArgumentToolDefinition("wake_computer", "Wake the computer."))
+	}
+	if _, ok := homeCatalogue.command(formGoodnight); ok {
+		definitions = append(definitions, homeNoArgumentToolDefinition("goodnight", "Turn off the house lights and devices for the night."))
+	}
+	definitions = append(definitions, homeNoArgumentToolDefinition("open_building_door", "Open the building door."))
+	return definitions
+}
+
+func homeLightPowerToolDefinition(catalogue *commandCatalogue) (chatToolDefinition, bool) {
+	rooms := []string{}
+	states := []string{}
+	if command, ok := catalogue.command(formRoomLightPower); ok {
+		rooms = appendUnique(rooms, command.Values.Room...)
+		states = appendUnique(states, command.Actions...)
+	}
+	if command, ok := catalogue.command(formAllLightsPower); ok {
+		rooms = appendUnique(rooms, "all")
+		states = appendUnique(states, command.Actions...)
+	}
+	if command, ok := catalogue.command(formLivingRoomCeilingPower); ok {
+		rooms = appendUnique(rooms, "living room ceiling")
+		states = appendUnique(states, command.Actions...)
+	}
+	if len(rooms) == 0 || len(states) == 0 {
+		return chatToolDefinition{}, false
+	}
+	return chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "set_lights",
-			Description: "Turn the lights in a room on or off, or all lights at once.",
+			Description: "Turn the lights in a room on or off, all lights at once, or the living room ceiling. Use living room for the small lamp and living room ceiling for the separate ceiling light.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
-					"room":  {Type: "string", Enum: allLightRooms, Description: "The room, or all for every room."},
-					"state": {Type: "string", Enum: onOffStates, Description: "Whether to turn the lights on or off."},
+					"room":  {Type: "string", Enum: rooms, Description: "The room, all for every room, or living room ceiling."},
+					"state": {Type: "string", Enum: states, Description: "Whether to turn the lights on or off."},
 				},
 				Required: []string{"room", "state"},
 			},
 		},
-	},
-	{
+	}, true
+}
+
+func homeLightBrightnessToolDefinition(catalogue *commandCatalogue) (chatToolDefinition, bool) {
+	rooms := []string{}
+	var brightness *catalogueBrightness
+	if command, ok := catalogue.command(formRoomLightBrightness); ok {
+		rooms = appendUnique(rooms, command.Values.Room...)
+		brightness = command.Values.Brightness
+	}
+	if command, ok := catalogue.command(formLivingRoomCeilingBrightness); ok {
+		rooms = appendUnique(rooms, "living room ceiling")
+		if brightness == nil {
+			brightness = command.Values.Brightness
+		}
+	}
+	if len(rooms) == 0 || brightness == nil {
+		return chatToolDefinition{}, false
+	}
+	return chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "set_light_brightness",
-			Description: "Set the brightness of the lights in a room as a percentage.",
+			Description: "Set the brightness of the lights in a room or the living room ceiling as a percentage.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
-					"room":    {Type: "string", Enum: lightRooms, Description: "The room."},
-					"percent": {Type: "integer", Description: "Brightness from 0 to 100.", Minimum: intPointer(0), Maximum: intPointer(100)},
+					"room":    {Type: "string", Enum: rooms, Description: "The room or living room ceiling."},
+					"percent": {Type: "integer", Description: "Brightness from 0 to 100.", Minimum: intPointer(brightness.Minimum), Maximum: intPointer(brightness.Maximum)},
 				},
 				Required: []string{"room", "percent"},
 			},
 		},
-	},
-	{
+	}, true
+}
+
+func homeLightColorToolDefinition(catalogue *commandCatalogue) (chatToolDefinition, bool) {
+	rooms := []string{}
+	if command, ok := catalogue.command(formRoomLightColor); ok {
+		rooms = appendUnique(rooms, command.Values.Room...)
+	}
+	if _, ok := catalogue.command(formLivingRoomCeilingColor); ok {
+		rooms = appendUnique(rooms, "living room ceiling")
+	}
+	if len(rooms) == 0 {
+		return chatToolDefinition{}, false
+	}
+	return chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
-			Name:        "set_device",
-			Description: "Turn a named device on or off.",
+			Name:        "set_light_color",
+			Description: "Set the colour of the lights in a room or the living room ceiling.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
-					"device": {Type: "string", Enum: homeDevices, Description: "The device to switch."},
-					"state":  {Type: "string", Enum: onOffStates, Description: "Whether to turn the device on or off."},
+					"room":  {Type: "string", Enum: rooms, Description: "The room or living room ceiling."},
+					"color": {Type: "string", Description: "Six hex digits, for example FF0000."},
 				},
-				Required: []string{"device", "state"},
+				Required: []string{"room", "color"},
 			},
 		},
-	},
-	{
+	}, true
+}
+
+func homeDeviceActions(catalogue *commandCatalogue) []string {
+	choices := []string{}
+	for _, form := range []string{formChristmasTreePower, formTVPower, formPrinterPower, formVacuumAction} {
+		command, ok := catalogue.command(form)
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(command.Command)
+		prefix := strings.Join(fields[:len(fields)-1], " ")
+		for _, action := range command.Actions {
+			choices = appendUnique(choices, prefix+" "+action)
+		}
+	}
+	return choices
+}
+
+func homeDeviceToolDefinition(catalogue *commandCatalogue) (chatToolDefinition, bool) {
+	choices := homeDeviceActions(catalogue)
+	if len(choices) == 0 {
+		return chatToolDefinition{}, false
+	}
+	return chatToolDefinition{
+		Type: "function",
+		Function: chatToolFunction{
+			Name:        "set_device",
+			Description: "Run one available device action, such as turning the TV or christmas tree on or off, turning the printer on, or starting or docking the vacuum.",
+			Parameters: chatToolParameters{
+				Type: "object",
+				Properties: map[string]chatToolProperty{
+					"action": {Type: "string", Enum: choices, Description: "The device action to perform."},
+				},
+				Required: []string{"action"},
+			},
+		},
+	}, true
+}
+
+func homeAutomationToolDefinition(catalogue *commandCatalogue) (chatToolDefinition, bool) {
+	rooms := []string{}
+	states := []string{}
+	if command, ok := catalogue.command(formRoomAutomation); ok {
+		rooms = appendUnique(rooms, command.Values.Room...)
+		states = appendUnique(states, command.Actions...)
+	}
+	if command, ok := catalogue.command(formGlobalAutomation); ok {
+		rooms = appendUnique(rooms, "all")
+		states = appendUnique(states, command.Actions...)
+	}
+	if len(rooms) == 0 || len(states) == 0 {
+		return chatToolDefinition{}, false
+	}
+	return chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "set_automation",
@@ -2935,24 +3152,36 @@ var homeToolDefinitions = []chatToolDefinition{
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
-					"room":  {Type: "string", Enum: automationRooms, Description: "The room, or all for every room except the middle bathroom."},
-					"state": {Type: "string", Enum: onOffStates, Description: "Whether to turn automation on or off."},
+					"room":  {Type: "string", Enum: rooms, Description: "The room, or all for every room except the middle bathroom."},
+					"state": {Type: "string", Enum: states, Description: "Whether to turn automation on or off."},
 				},
 				Required: []string{"room", "state"},
 			},
 		},
-	},
-	{
+	}, true
+}
+
+func homeNoArgumentToolDefinition(name string, description string) chatToolDefinition {
+	return chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
-			Name:        "open_building_door",
-			Description: "Open the building door.",
+			Name:        name,
+			Description: description,
 			Parameters: chatToolParameters{
 				Type:       "object",
 				Properties: map[string]chatToolProperty{},
 			},
 		},
-	},
+	}
+}
+
+func appendUnique(values []string, additions ...string) []string {
+	for _, addition := range additions {
+		if !stringInSlice(addition, values) {
+			values = append(values, addition)
+		}
+	}
+	return values
 }
 
 // replyToolDefinition asks the model to end its turn with its spoken reply and state
@@ -2996,12 +3225,12 @@ var shortcutToolDefinitions = []chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "create_shortcut",
-			Description: "Create a shortcut that runs a home command when the whole transcript matches. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one of the commands the home tools can produce; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated when the shortcut matches.",
+			Description: "Create a shortcut that runs a home command when the whole transcript matches. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one the loaded home command catalogue supports (standard forms and allowed legacy equivalents) or building door open; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated against the catalogue when the shortcut matches.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
 					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
-					"command": {Type: "string", Description: "A command the home tools can produce, or a template using captures, for example kitchen lights off or office lights brightness ${1}."},
+					"command": {Type: "string", Description: "A catalogue-supported home command or allowed legacy equivalent, or a template using captures, for example kitchen light off or office lights brightness ${1}."},
 				},
 				Required: []string{"regex", "command"},
 			},
@@ -3011,13 +3240,13 @@ var shortcutToolDefinitions = []chatToolDefinition{
 		Type: "function",
 		Function: chatToolFunction{
 			Name:        "update_shortcut",
-			Description: "Replace an existing home shortcut. Use an index from list_shortcuts. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one of the commands the home tools can produce; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated when the shortcut matches. Custom shortcuts cannot be updated.",
+			Description: "Replace an existing home shortcut. Use an index from list_shortcuts. The regex must start with ^ and end with $. Matching is case-insensitive, and transcripts often end with punctuation such as a full stop, so allow it (for example ^movie time\\W*$). The command may use regex capture placeholders ($1, ${1}, ${name}; $$ for a literal $) filled from the transcript at match time; use ${1} when text follows a placeholder directly. For example, regex ^office (\\d+) percent\\W*$ with command office lights brightness ${1} sends office lights brightness 5 for office 5 percent. A command without placeholders must be one the loaded home command catalogue supports (standard forms and allowed legacy equivalents) or building door open; a command with placeholders only needs every placeholder to refer to an existing group, and the expanded command is validated against the catalogue when the shortcut matches. Custom shortcuts cannot be updated.",
 			Parameters: chatToolParameters{
 				Type: "object",
 				Properties: map[string]chatToolProperty{
 					"index":   {Type: "integer", Description: "Shortcut index from list_shortcuts.", Minimum: intPointer(0)},
 					"regex":   {Type: "string", Description: "Anchored regex starting with ^ and ending with $."},
-					"command": {Type: "string", Description: "A command the home tools can produce, or a template using captures, for example kitchen lights off or office lights brightness ${1}."},
+					"command": {Type: "string", Description: "A catalogue-supported home command or allowed legacy equivalent, or a template using captures, for example kitchen light off or office lights brightness ${1}."},
 				},
 				Required: []string{"index", "regex", "command"},
 			},
@@ -3043,8 +3272,9 @@ var shortcutToolDefinitions = []chatToolDefinition{
 // with tools enabled. reply is always offered; shortcut tools are included only when
 // -shortcuts is set.
 func enabledToolDefinitions() []chatToolDefinition {
-	definitions := make([]chatToolDefinition, 0, len(homeToolDefinitions)+1+len(shortcutToolDefinitions))
-	definitions = append(definitions, homeToolDefinitions...)
+	homeTools := homeToolDefinitions()
+	definitions := make([]chatToolDefinition, 0, len(homeTools)+1+len(shortcutToolDefinitions))
+	definitions = append(definitions, homeTools...)
 	definitions = append(definitions, replyToolDefinition)
 	if shortcutsFilePath != "" {
 		definitions = append(definitions, shortcutToolDefinitions...)
@@ -3074,7 +3304,7 @@ func sendSonioxConfig(conn *websocket.Conn) bool {
 		SampleRate:    16000,
 		NumChannels:   1,
 		LanguageHints: []string{language},
-		Context:       sonioxHomeContext,
+		Context:       sonioxHomeContext(),
 	}
 	messageBytes, err := json.Marshal(message)
 	if err != nil {
@@ -3381,6 +3611,9 @@ func executeHomeToolCall(ctx context.Context, toolCall chatToolCall) string {
 // command string. Invalid arguments are reported as errors so the tool result tells the
 // model what to fix.
 func homeToolCommand(name string, arguments string) (string, error) {
+	if homeCatalogue == nil {
+		return "", fmt.Errorf("home commands are unavailable")
+	}
 	switch name {
 	case "set_lights":
 		var argumentsValue struct {
@@ -3390,13 +3623,23 @@ func homeToolCommand(name string, arguments string) (string, error) {
 		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
-		if err := validateEnum("room", argumentsValue.Room, allLightRooms); err != nil {
-			return "", err
+		switch argumentsValue.Room {
+		case "all":
+			if err := validateCatalogueFormAction(formAllLightsPower, argumentsValue.State); err != nil {
+				return "", err
+			}
+			return "all lights " + argumentsValue.State, nil
+		case "living room ceiling":
+			if err := validateCatalogueFormAction(formLivingRoomCeilingPower, argumentsValue.State); err != nil {
+				return "", err
+			}
+			return "living room ceiling " + argumentsValue.State, nil
+		default:
+			if err := validateCatalogueRoomAction(formRoomLightPower, argumentsValue.Room, argumentsValue.State); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("%s light %s", argumentsValue.Room, argumentsValue.State), nil
 		}
-		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("%s lights %s", argumentsValue.Room, argumentsValue.State), nil
 
 	case "set_light_brightness":
 		var argumentsValue struct {
@@ -3406,32 +3649,53 @@ func homeToolCommand(name string, arguments string) (string, error) {
 		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
-		if err := validateEnum("room", argumentsValue.Room, lightRooms); err != nil {
-			return "", err
-		}
 		if argumentsValue.Percent == nil {
 			return "", fmt.Errorf("invalid arguments: percent is required")
 		}
-		if *argumentsValue.Percent < 0 || *argumentsValue.Percent > 100 {
-			return "", fmt.Errorf("invalid percent %d (must be between 0 and 100)", *argumentsValue.Percent)
+		if argumentsValue.Room == "living room ceiling" {
+			if err := validateCatalogueBrightness(formLivingRoomCeilingBrightness, "", *argumentsValue.Percent); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("living room ceiling brightness %d", *argumentsValue.Percent), nil
 		}
-		return fmt.Sprintf("%s lights brightness %d", argumentsValue.Room, *argumentsValue.Percent), nil
+		if err := validateCatalogueBrightness(formRoomLightBrightness, argumentsValue.Room, *argumentsValue.Percent); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s light brightness %d", argumentsValue.Room, *argumentsValue.Percent), nil
 
-	case "set_device":
+	case "set_light_color":
 		var argumentsValue struct {
-			Device string `json:"device"`
-			State  string `json:"state"`
+			Room  string `json:"room"`
+			Color string `json:"color"`
 		}
 		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
-		if err := validateEnum("device", argumentsValue.Device, homeDevices); err != nil {
+		if !isHexColor(argumentsValue.Color) {
+			return "", fmt.Errorf("invalid color %q (must be six hex digits)", argumentsValue.Color)
+		}
+		if argumentsValue.Room == "living room ceiling" {
+			if err := validateCatalogueColor(formLivingRoomCeilingColor, ""); err != nil {
+				return "", err
+			}
+			return "living room ceiling color " + argumentsValue.Color, nil
+		}
+		if err := validateCatalogueColor(formRoomLightColor, argumentsValue.Room); err != nil {
 			return "", err
 		}
-		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
+		return fmt.Sprintf("%s light color %s", argumentsValue.Room, argumentsValue.Color), nil
+
+	case "set_device":
+		var argumentsValue struct {
+			Action string `json:"action"`
+		}
+		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("%s %s", argumentsValue.Device, argumentsValue.State), nil
+		if err := validateEnum("action", argumentsValue.Action, homeDeviceActions(homeCatalogue)); err != nil {
+			return "", err
+		}
+		return argumentsValue.Action, nil
 
 	case "set_automation":
 		var argumentsValue struct {
@@ -3441,29 +3705,128 @@ func homeToolCommand(name string, arguments string) (string, error) {
 		if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
 			return "", err
 		}
-		if err := validateEnum("room", argumentsValue.Room, automationRooms); err != nil {
-			return "", err
-		}
-		if err := validateEnum("state", argumentsValue.State, onOffStates); err != nil {
-			return "", err
-		}
 		if argumentsValue.Room == "all" {
-			return "auto " + argumentsValue.State, nil
-		}
-		return fmt.Sprintf("auto %s %s", argumentsValue.Room, argumentsValue.State), nil
-
-	case "open_building_door":
-		if strings.TrimSpace(arguments) != "" {
-			var argumentsValue struct{}
-			if err := decodeToolArguments(arguments, &argumentsValue); err != nil {
+			if err := validateCatalogueFormAction(formGlobalAutomation, argumentsValue.State); err != nil {
 				return "", err
 			}
+			return "automation " + argumentsValue.State, nil
+		}
+		if err := validateCatalogueRoomAction(formRoomAutomation, argumentsValue.Room, argumentsValue.State); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("%s automation %s", argumentsValue.Room, argumentsValue.State), nil
+
+	case "wake_computer":
+		if err := validateCatalogueFormAction(formComputerWake, "wake"); err != nil {
+			return "", err
+		}
+		if err := decodeNoArguments(arguments); err != nil {
+			return "", err
+		}
+		return "computer wake", nil
+
+	case "goodnight":
+		if err := validateCatalogueFormAction(formGoodnight, "goodnight"); err != nil {
+			return "", err
+		}
+		if err := decodeNoArguments(arguments); err != nil {
+			return "", err
+		}
+		return "goodnight", nil
+
+	case "open_building_door":
+		if err := decodeNoArguments(arguments); err != nil {
+			return "", err
 		}
 		return "building door open", nil
 
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+func validateCatalogueFormAction(form string, action string) error {
+	command, ok := homeCatalogue.command(form)
+	if !ok {
+		return fmt.Errorf("command is unavailable")
+	}
+	if !stringInSlice(action, command.Actions) {
+		return fmt.Errorf("invalid action %q", action)
+	}
+	return nil
+}
+
+func validateCatalogueRoomAction(form string, room string, action string) error {
+	command, ok := homeCatalogue.command(form)
+	if !ok {
+		return fmt.Errorf("command is unavailable")
+	}
+	if !stringInSlice(room, command.Values.Room) {
+		return fmt.Errorf("invalid room %q", room)
+	}
+	if !stringInSlice(action, command.Actions) {
+		return fmt.Errorf("invalid action %q", action)
+	}
+	return nil
+}
+
+func validateCatalogueBrightness(form string, room string, percent int) error {
+	command, ok := homeCatalogue.command(form)
+	if !ok {
+		return fmt.Errorf("command is unavailable")
+	}
+	if isRoomCatalogueForm(form) {
+		if !stringInSlice(room, command.Values.Room) {
+			return fmt.Errorf("invalid room %q", room)
+		}
+	} else if room != "" {
+		return fmt.Errorf("invalid room %q", room)
+	}
+	if command.Values.Brightness == nil {
+		return fmt.Errorf("brightness range is unavailable")
+	}
+	if percent < command.Values.Brightness.Minimum || percent > command.Values.Brightness.Maximum {
+		return fmt.Errorf("invalid percent %d (must be between %d and %d)",
+			percent, command.Values.Brightness.Minimum, command.Values.Brightness.Maximum)
+	}
+	return nil
+}
+
+func validateCatalogueColor(form string, room string) error {
+	command, ok := homeCatalogue.command(form)
+	if !ok {
+		return fmt.Errorf("command is unavailable")
+	}
+	if isRoomCatalogueForm(form) {
+		if !stringInSlice(room, command.Values.Room) {
+			return fmt.Errorf("invalid room %q", room)
+		}
+	} else if room != "" {
+		return fmt.Errorf("invalid room %q", room)
+	}
+	return nil
+}
+
+func isHexColor(value string) bool {
+	if len(value) != 6 {
+		return false
+	}
+	for _, character := range value {
+		if (character < '0' || character > '9') &&
+			(character < 'a' || character > 'f') &&
+			(character < 'A' || character > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeNoArguments(arguments string) error {
+	if strings.TrimSpace(arguments) == "" {
+		return nil
+	}
+	var argumentsValue struct{}
+	return decodeToolArguments(arguments, &argumentsValue)
 }
 
 // decodeToolArguments parses a tool call's JSON arguments. An empty arguments string is
@@ -3504,9 +3867,72 @@ func buildHomeCommandURL(command string) (string, error) {
 	return parsed.String(), nil
 }
 
+// normalizedHomeEndpoint returns a canonical scheme://host[:port]/path key for
+// matching shortcut URLs against HOME_COMMAND_URL, ignoring userinfo, query, fragment,
+// host/scheme case and default ports. The path is kept exact apart from decoding
+// percent-encoded unreserved characters because servers can route /hook and /hook/
+// differently.
+func normalizedHomeEndpoint(rawURL string) (string, bool) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	if scheme == "" || host == "" {
+		return "", false
+	}
+	port := parsed.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	authority := host
+	if port != "" {
+		authority = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		authority = "[" + host + "]"
+	}
+	return scheme + "://" + authority + normalizedEscapedPath(parsed), true
+}
+
+func normalizedEscapedPath(parsed *url.URL) string {
+	escapedPath := parsed.EscapedPath()
+	if escapedPath == "" {
+		return "/"
+	}
+	var builder strings.Builder
+	builder.Grow(len(escapedPath))
+	for index := 0; index < len(escapedPath); index++ {
+		if escapedPath[index] == '%' && index+2 < len(escapedPath) {
+			value, err := strconv.ParseUint(escapedPath[index+1:index+3], 16, 8)
+			if err == nil && isUnreservedPathByte(byte(value)) {
+				builder.WriteByte(byte(value))
+				index += 2
+				continue
+			}
+		}
+		builder.WriteByte(escapedPath[index])
+	}
+	return builder.String()
+}
+
+func isUnreservedPathByte(value byte) bool {
+	return (value >= 'A' && value <= 'Z') || (value >= 'a' && value <= 'z') ||
+		(value >= '0' && value <= '9') || value == '-' || value == '.' ||
+		value == '_' || value == '~'
+}
+
+func sameHomeAuthentication(candidate *url.URL, base *url.URL) bool {
+	if candidate.User == nil || base.User == nil {
+		return candidate.User == nil && base.User == nil
+	}
+	return candidate.User.String() == base.User.String()
+}
+
 // homeShortcutCommand reports whether shortcutURL is HOME_COMMAND_URL plus a single
 // command query parameter, comparing the parsed URLs rather than string prefixes. It
-// returns the command when it is.
+// returns the command when it is. Rebuilding the URL requires the exact escaped path
+// too; equivalent path encodings are still validated through the custom shortcut path.
 func homeShortcutCommand(shortcutURL string) (string, bool) {
 	if homeCommandURL == "" {
 		return "", false
@@ -3519,11 +3945,15 @@ func homeShortcutCommand(shortcutURL string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	candidateWithoutQuery := *candidate
-	candidateWithoutQuery.RawQuery = ""
-	baseWithoutQuery := *base
-	baseWithoutQuery.RawQuery = ""
-	if candidateWithoutQuery.String() != baseWithoutQuery.String() {
+	if candidate.EscapedPath() != base.EscapedPath() {
+		return "", false
+	}
+	candidateEndpoint, candidateOK := normalizedHomeEndpoint(shortcutURL)
+	baseEndpoint, baseOK := normalizedHomeEndpoint(homeCommandURL)
+	if !candidateOK || !baseOK || candidateEndpoint != baseEndpoint {
+		return "", false
+	}
+	if !sameHomeAuthentication(candidate, base) {
 		return "", false
 	}
 	candidateQuery, err := url.ParseQuery(candidate.RawQuery)
@@ -3543,6 +3973,107 @@ func homeShortcutCommand(shortcutURL string) (string, bool) {
 		return "", false
 	}
 	return commands[0], true
+}
+
+// sameHomeCommandEndpoint reports whether shortcutURL points at the same base URL as
+// HOME_COMMAND_URL, ignoring query, fragment, userinfo and default ports. A custom
+// shortcut aimed at that endpoint must still have any command query values validated
+// rather than bypassing home command validation through extra parameters or a fragment.
+func sameHomeCommandEndpoint(shortcutURL string) bool {
+	if homeCommandURL == "" {
+		return false
+	}
+	candidateEndpoint, candidateOK := normalizedHomeEndpoint(shortcutURL)
+	baseEndpoint, baseOK := normalizedHomeEndpoint(homeCommandURL)
+	return candidateOK && baseOK && candidateEndpoint == baseEndpoint
+}
+
+func validateHomeCommandQuery(requestURL string) error {
+	parsed, err := url.Parse(requestURL)
+	if err != nil {
+		return fmt.Errorf("invalid home command URL")
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return fmt.Errorf("invalid home command query")
+	}
+	for _, command := range query["command"] {
+		if err := validateHomeCommand(command); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateShortcutRequestURL applies the shortcut command guard to a request URL,
+// including redirect destinations. It also refuses command query parameters when no
+// HOME_COMMAND_URL is configured.
+func validateShortcutRequestURL(requestURL string) error {
+	if homeCommandURL == "" {
+		if shortcutHasCommandQuery(requestURL) {
+			return fmt.Errorf("HOME_COMMAND_URL is not configured")
+		}
+		return nil
+	}
+	if command, ok := homeShortcutCommand(requestURL); ok {
+		return validateHomeCommand(command)
+	}
+	if sameHomeCommandEndpoint(requestURL) {
+		return validateHomeCommandQuery(requestURL)
+	}
+	return nil
+}
+
+func shortcutHasCommandQuery(shortcutURL string) bool {
+	parsed, err := url.Parse(shortcutURL)
+	if err != nil {
+		return false
+	}
+	for _, field := range strings.Split(parsed.RawQuery, "&") {
+		if field == "" {
+			continue
+		}
+		key, _, _ := strings.Cut(field, "=")
+		decodedKey, err := url.QueryUnescape(key)
+		if err != nil {
+			continue
+		}
+		if decodedKey == "command" {
+			return true
+		}
+	}
+	return false
+}
+
+// validateShortcutHomeQueries checks command query values on a shortcut URL that
+// targets the HOME_COMMAND_URL endpoint when it is created or updated through the HTTP
+// API. Placeholder templates use the same partial group checks as the model tools;
+// expanded commands are validated again at execution time. Without HOME_COMMAND_URL,
+// only shortcuts carrying a command query parameter are refused.
+func validateShortcutHomeQueries(pattern *regexp.Regexp, shortcutURL string) error {
+	if homeCommandURL == "" {
+		if shortcutHasCommandQuery(shortcutURL) {
+			return fmt.Errorf("HOME_COMMAND_URL is not configured")
+		}
+		return nil
+	}
+	if !sameHomeCommandEndpoint(shortcutURL) {
+		return nil
+	}
+	parsed, err := url.Parse(shortcutURL)
+	if err != nil {
+		return fmt.Errorf("invalid shortcut URL")
+	}
+	query, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return fmt.Errorf("invalid home command query")
+	}
+	for _, command := range query["command"] {
+		if err := validateShortcutCommand(pattern, command); err != nil {
+			return fmt.Errorf("invalid home command: %w", err)
+		}
+	}
+	return nil
 }
 
 // sendHomeCommand POSTs one command to HOME_COMMAND_URL as its query parameter. Gweet is
@@ -3697,6 +4228,9 @@ func shortcutPlaceholders(template string) []shortcutPlaceholder {
 // is accepted as a template if every placeholder refers to a group the regex defines.
 // Expanded commands are checked again at match time.
 func validateShortcutCommand(pattern *regexp.Regexp, command string) error {
+	if homeCatalogue == nil {
+		return fmt.Errorf("home commands are unavailable")
+	}
 	placeholders := shortcutPlaceholders(command)
 	if len(placeholders) == 0 {
 		return validateHomeCommand(command)
@@ -3741,66 +4275,184 @@ func newHomeShortcut(regex string, command string) (shortcut, error) {
 	return shortcut{Pattern: compiled, rawPattern: cleaned, URL: shortcutURL}, nil
 }
 
-// parseHomeCommand parses a brain2 home command back into a tool name and arguments so
-// it can be checked by homeToolCommand without duplicating the allowed values.
-func parseHomeCommand(command string) (string, string, error) {
-	encode := func(value any) string {
-		data, _ := json.Marshal(value)
-		return string(data)
-	}
-	for _, state := range onOffStates {
-		for _, room := range automationRooms {
-			expected := "auto " + room + " " + state
-			if room == "all" {
-				expected = "auto " + state
-			}
-			if command == expected {
-				return "set_automation", encode(map[string]string{"room": room, "state": state}), nil
-			}
-		}
-		for _, room := range allLightRooms {
-			if command == room+" lights "+state {
-				return "set_lights", encode(map[string]string{"room": room, "state": state}), nil
-			}
-		}
-		for _, device := range homeDevices {
-			if command == device+" "+state {
-				return "set_device", encode(map[string]string{"device": device, "state": state}), nil
-			}
-		}
+// validateHomeCommand checks a stored, expanded or newly entered home command
+// against the loaded catalogue, accepting the standard forms and the documented
+// legacy equivalents. The building door is the only exception, and only when the
+// catalogue is available.
+func validateHomeCommand(command string) error {
+	if homeCatalogue == nil {
+		return fmt.Errorf("home commands are unavailable")
 	}
 	if command == "building door open" {
-		return "open_building_door", "{}", nil
+		return nil
 	}
-	for _, room := range lightRooms {
-		prefix := room + " lights brightness "
-		if !strings.HasPrefix(command, prefix) {
-			continue
-		}
-		percentText := strings.TrimPrefix(command, prefix)
-		percent, err := strconv.Atoi(percentText)
-		if err != nil || strconv.Itoa(percent) != percentText {
-			return "", "", fmt.Errorf("command %q is not a home command", command)
-		}
-		return "set_light_brightness", encode(map[string]any{"room": room, "percent": percent}), nil
+	switch command {
+	case "computer wake", "start zeus":
+		return validateCatalogueFormAction(formComputerWake, "wake")
+	case "goodnight":
+		return validateCatalogueFormAction(formGoodnight, "goodnight")
 	}
-	return "", "", fmt.Errorf("command %q is not a home command", command)
+	if prefix, action, ok := splitCatalogueCommandAction(command, "on", "off"); ok {
+		return validateCataloguePowerPrefix(prefix, action)
+	}
+	if prefix, action, ok := splitCatalogueCommandAction(command, "start", "dock"); ok {
+		if prefix == "vacuum" {
+			return validateCatalogueFormAction(formVacuumAction, action)
+		}
+	}
+	if prefix, value, ok := strings.Cut(command, " brightness "); ok {
+		percent, ok := parseBrightnessValue(value)
+		if !ok {
+			return fmt.Errorf("command %q is not a home command", command)
+		}
+		return validateCatalogueBrightnessPrefix(prefix, percent)
+	}
+	if prefix, value, ok := strings.Cut(command, " color "); ok {
+		if !isValidCatalogueColorValue(value) {
+			return fmt.Errorf("command %q is not a home command", command)
+		}
+		return validateCatalogueColorPrefix(prefix)
+	}
+	return fmt.Errorf("command %q is not a home command", command)
 }
 
-// validateHomeCommand checks that a command is exactly one the home tools can produce.
-func validateHomeCommand(command string) error {
-	toolName, arguments, err := parseHomeCommand(command)
-	if err != nil {
-		return err
+func splitCatalogueCommandAction(command string, actions ...string) (string, string, bool) {
+	for _, action := range actions {
+		suffix := " " + action
+		if strings.HasSuffix(command, suffix) {
+			return strings.TrimSuffix(command, suffix), action, true
+		}
 	}
-	canonical, err := homeToolCommand(toolName, arguments)
-	if err != nil {
-		return err
+	return "", "", false
+}
+
+func naturalRoomName(room string) string {
+	switch room {
+	case "livingroom":
+		return "living room"
+	case "middlebathroom":
+		return "middle bathroom"
+	default:
+		return room
 	}
-	if canonical != command {
-		return fmt.Errorf("command %q is not a home command", command)
+}
+
+func validateCataloguePowerPrefix(prefix string, action string) error {
+	switch prefix {
+	case "christmas tree":
+		return validateCatalogueFormAction(formChristmasTreePower, action)
+	case "tv", "livingroom tv":
+		return validateCatalogueFormAction(formTVPower, action)
+	case "printer":
+		return validateCatalogueFormAction(formPrinterPower, action)
+	case "vacuum":
+		if action == "on" {
+			action = "start"
+		} else {
+			action = "dock"
+		}
+		return validateCatalogueFormAction(formVacuumAction, action)
+	case "automation":
+		return validateCatalogueFormAction(formGlobalAutomation, action)
+	case "all lights":
+		return validateCatalogueFormAction(formAllLightsPower, action)
+	case "living room ceiling", "livingroom light", "livingroom lights":
+		return validateCatalogueFormAction(formLivingRoomCeilingPower, action)
+	case "livingroom lamp", "living room lamp":
+		return validateCatalogueRoomAction(formRoomLightPower, "living room", action)
 	}
-	return nil
+	if prefix == "auto" {
+		return validateCatalogueFormAction(formGlobalAutomation, action)
+	}
+	if room, ok := strings.CutPrefix(prefix, "auto "); ok {
+		return validateCatalogueRoomAction(formRoomAutomation, naturalRoomName(room), action)
+	}
+	if room, ok := strings.CutSuffix(prefix, " automation"); ok {
+		return validateCatalogueRoomAction(formRoomAutomation, naturalRoomName(room), action)
+	}
+	if room, ok := strings.CutSuffix(prefix, " light"); ok {
+		return validateCatalogueRoomAction(formRoomLightPower, naturalRoomName(room), action)
+	}
+	if room, ok := strings.CutSuffix(prefix, " lights"); ok {
+		return validateCatalogueRoomAction(formRoomLightPower, naturalRoomName(room), action)
+	}
+	return fmt.Errorf("command is not a home command")
+}
+
+func validateCatalogueBrightnessPrefix(prefix string, percent int) error {
+	switch prefix {
+	case "living room ceiling", "livingroom light", "livingroom lights":
+		return validateCatalogueBrightness(formLivingRoomCeilingBrightness, "", percent)
+	}
+	if room, ok := strings.CutSuffix(prefix, " light"); ok {
+		return validateCatalogueBrightness(formRoomLightBrightness, naturalRoomName(room), percent)
+	}
+	if room, ok := strings.CutSuffix(prefix, " lights"); ok {
+		return validateCatalogueBrightness(formRoomLightBrightness, naturalRoomName(room), percent)
+	}
+	return fmt.Errorf("command is not a home command")
+}
+
+func validateCatalogueColorPrefix(prefix string) error {
+	switch prefix {
+	case "living room ceiling", "livingroom light", "livingroom lights":
+		return validateCatalogueColor(formLivingRoomCeilingColor, "")
+	}
+	if room, ok := strings.CutSuffix(prefix, " light"); ok {
+		return validateCatalogueColor(formRoomLightColor, naturalRoomName(room))
+	}
+	if room, ok := strings.CutSuffix(prefix, " lights"); ok {
+		return validateCatalogueColor(formRoomLightColor, naturalRoomName(room))
+	}
+	return fmt.Errorf("command is not a home command")
+}
+
+var legacyCatalogueColorPattern = regexp.MustCompile(
+	`^[0-9.]+,[0-9.]+ [0-9A-Fa-f]{6} [0-9.]+,[0-9.]+,[0-9.]+$`,
+)
+
+func isValidCatalogueColorValue(value string) bool {
+	return isHexColor(value) || legacyCatalogueColorPattern.MatchString(value)
+}
+
+func parseBrightnessValue(value string) (int, bool) {
+	if value == "" {
+		return 0, false
+	}
+	percent := 0
+	for _, character := range value {
+		digit, ok := decimalDigitValue(character)
+		if !ok {
+			return 0, false
+		}
+		percent = percent*10 + digit
+		if percent > 100 {
+			return 0, false
+		}
+	}
+	return percent, true
+}
+
+func decimalDigitValue(character rune) (int, bool) {
+	if character >= '0' && character <= '9' {
+		return int(character - '0'), true
+	}
+	if character <= 0xFFFF {
+		for _, block := range unicode.Nd.R16 {
+			if block.Stride == 0 || uint16(character) < block.Lo || uint16(character) > block.Hi {
+				continue
+			}
+			return int((uint16(character) - block.Lo) / block.Stride % 10), true
+		}
+		return 0, false
+	}
+	for _, block := range unicode.Nd.R32 {
+		if block.Stride == 0 || uint32(character) < block.Lo || uint32(character) > block.Hi {
+			continue
+		}
+		return int((uint32(character) - block.Lo) / block.Stride % 10), true
+	}
+	return 0, false
 }
 
 // executeShortcutToolCall validates and carries out one shortcut management tool call.

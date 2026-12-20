@@ -132,6 +132,7 @@ func writeFakeServerMessage(t *testing.T, conn *websocket.Conn, message any) {
 
 func startTestLiveSession(t *testing.T, tools bool, idleTimeout time.Duration, queueSize int) (*liveSession, *fakeGeminiLiveServer, *websocket.Conn, *chatBackend, map[string]any) {
 	t.Helper()
+	loadTestCatalogue(t)
 	backend := &chatBackend{
 		Name:         "live",
 		Live:         true,
@@ -372,7 +373,10 @@ func TestLiveSessionSetupAudioAndInterruption(t *testing.T) {
 		name, _ := declaration["name"].(string)
 		declarationsByName[name] = declaration
 	}
-	for _, want := range []string{"set_lights", "set_light_brightness", "set_device", "set_automation", "open_building_door"} {
+	for _, want := range []string{
+		"set_lights", "set_light_brightness", "set_light_color", "set_device",
+		"set_automation", "wake_computer", "goodnight", "open_building_door",
+	} {
 		declaration := declarationsByName[want]
 		if declaration == nil {
 			t.Errorf("setup is missing tool %q", want)
@@ -412,8 +416,18 @@ func TestLiveSessionSetupAudioAndInterruption(t *testing.T) {
 	roomProperty, ok := lightsProperties["room"].(map[string]any)
 	if !ok || roomProperty["type"] != "string" {
 		t.Errorf("set_lights room property: %#v", lightsProperties["room"])
-	} else if enum, ok := roomProperty["enum"].([]any); !ok || len(enum) == 0 || enum[0] != "bedroom" || enum[len(enum)-1] != "all" {
+	} else if enum, ok := roomProperty["enum"].([]any); !ok || len(enum) == 0 {
 		t.Errorf("set_lights room enum: %#v", roomProperty["enum"])
+	} else {
+		values := map[string]bool{}
+		for _, value := range enum {
+			values[value.(string)] = true
+		}
+		for _, want := range []string{"living room", "living room ceiling", "all"} {
+			if !values[want] {
+				t.Errorf("set_lights room enum is missing %q: %#v", want, enum)
+			}
+		}
 	}
 	required, ok := lightsSchema["required"].([]any)
 	if !ok || len(required) != 2 || required[0] != "room" || required[1] != "state" {
@@ -579,7 +593,7 @@ func TestLiveSessionToolsAndEndConversation(t *testing.T) {
 	first := responsesByID["call-1"]
 	if first == nil || first["name"] != "set_lights" {
 		t.Errorf("set_lights tool response: %#v", first)
-	} else if result := first["response"].(map[string]any)["result"].(string); !strings.Contains(result, "command sent: kitchen lights off") {
+	} else if result := first["response"].(map[string]any)["result"].(string); !strings.Contains(result, "command sent: kitchen light off") {
 		t.Errorf("set_lights tool response result: %q", result)
 	}
 	second := responsesByID["call-2"]
@@ -590,8 +604,8 @@ func TestLiveSessionToolsAndEndConversation(t *testing.T) {
 	}
 	select {
 	case command := <-commands:
-		if command != "kitchen lights off" {
-			t.Errorf("home command: got %q, want kitchen lights off", command)
+		if command != "kitchen light off" {
+			t.Errorf("home command: got %q, want kitchen light off", command)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for home command")
@@ -1136,7 +1150,7 @@ func TestLiveSessionHomeToolCancellationStopsWork(t *testing.T) {
 	if response["id"] != "call-2" || response["name"] != "set_lights" {
 		t.Errorf("tool response after cancellation: %#v", response)
 	}
-	if result := response["response"].(map[string]any)["result"].(string); !strings.Contains(result, "command sent: kitchen lights on") {
+	if result := response["response"].(map[string]any)["result"].(string); !strings.Contains(result, "command sent: kitchen light on") {
 		t.Errorf("tool result after cancellation: %q", result)
 	}
 }
@@ -1189,8 +1203,8 @@ func TestLiveSessionHeldToolCallCancelledBeforeResponseWrite(t *testing.T) {
 	})
 	select {
 	case command := <-commands:
-		if command != "kitchen lights off" {
-			t.Errorf("home command: got %q, want kitchen lights off", command)
+		if command != "kitchen light off" {
+			t.Errorf("home command: got %q, want kitchen light off", command)
 		}
 	case <-time.After(2 * time.Second):
 		session.writeMutex.Unlock()

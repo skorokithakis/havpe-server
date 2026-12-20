@@ -51,7 +51,8 @@ required.
 | `SONIOX_API_KEY`     | Yes*     | Your Soniox API key. Not required in recording mode, or when every configured device backend uses Gemini Live. |
 | `SONIOX_REGION`      | No       | Soniox cluster: `us` (default), `eu`, `jp`, or `in`. Must match the region of the Soniox project the key belongs to; an EU key only works with `eu`. |
 | `SONIOX_VOICE`       | No       | Soniox TTS voice name. Defaults to `Sebastian`.                                                |
-| `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Required at startup when any backend has `tools` enabled. |
+| `HOME_COMMAND_URL`   | No       | Secret URL for home tool commands, POSTed as `?command=<command>` to brain2 through Gweet. Read independently of backend tools so stored home shortcuts are recognised and validated. If unset, startup continues with home commands disabled and shortcuts with a `command` query parameter are refused on save and execution; other webhooks still work. |
+| `HOME_COMMAND_CATALOGUE_URL` | No | Read-only brain2 command catalogue URL, fetched once at startup without authentication. Defaults to `http://127.0.0.1:27535/api/commands`; URLs with userinfo are rejected. Restart to refresh. If unavailable, malformed, inconsistent or empty, home commands are disabled with a logged warning. |
 | `SYMPHONY_BASE_URL`  | No       | Symphony daemon base URL for the Live ticket tools. Both this and `SYMPHONY_API_TOKEN` are needed to offer them. |
 | `SYMPHONY_API_TOKEN` | No       | Symphony API token for the Live ticket tools. Secret; only whether it is set is shown on the status page. |
 | `ANTHROPIC_API_KEY`  | No       | Anthropic API key for the Live `ask_claude` tool. Secret; only whether it is set is shown on the status page. |
@@ -107,10 +108,10 @@ The `stt_language` setting (from `STT_LANGUAGE` or the settings file) is also
 used as the TTS language, so replies are spoken in the same language that is
 transcribed.
 
-The Soniox realtime STT config includes a fixed home-automation context with
-the domain, rooms, device terms and a description of the voice commands. It
-lives in `sonioxHomeContext` in `main.go` and must stay in sync with the home
-tool definitions.
+The Soniox realtime STT config includes a home-automation context derived
+from the loaded brain2 command catalogue: the domain, available rooms and
+device terms, and a description of the available voice commands. When the
+catalogue is unavailable it only mentions the speaker-volume command.
 
 ### Chat backends
 
@@ -169,7 +170,7 @@ them.
   `BidiGenerateContent` WebSocket endpoint, and exactly one of `api_key` and
   `api_key_env` is required. Live devices do not use Soniox, transcript
   shortcuts, or conversation history across wake sessions. With `tools`
-  enabled they get the five home tools, `end_conversation`, and the Live-only
+  enabled they get the catalogue-derived home tools, `end_conversation`, and the Live-only
   tools described under [Gemini Live](#gemini-live) independently; the text
   `reply` and shortcut editing tools are not exposed. A session ends on
   explicit stop, on `end_conversation`, or after 15 seconds without speech or
@@ -277,15 +278,35 @@ reject a forced tool call. If the model returns plain text instead of calling
 question-mark follow-up rule, which applies only to backends with `tools`
 disabled.
 
-The five home function tools are:
+When a backend has `"tools": true`, home tools are derived from the brain2
+catalogue returned by `HOME_COMMAND_CATALOGUE_URL` (a read-only GET without
+authentication, default `http://127.0.0.1:27535/api/commands`). The catalogue URL
+must not include userinfo. The catalogue is read once at startup: restart the
+server to pick up brain2 configuration changes. A failed, malformed,
+inconsistent or empty catalogue logs a warning and leaves the server running
+with all home controls disabled: no home tools, no home shortcut sends and no
+building-door tool. A missing `HOME_COMMAND_URL` also disables home commands
+without stopping startup and blocks shortcut URLs carrying a `command` query
+parameter while leaving other webhooks working. Disabled forms are not offered,
+and the model can only call controls present in the catalogue.
 
-| Tool                     | Arguments                                                                                     | brain2 command                    |
-|--------------------------|-----------------------------------------------------------------------------------------------|-----------------------------------|
-| `set_lights`             | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`, `all`; `state`: `on`, `off`   | `{room} lights {state}`           |
-| `set_light_brightness`   | `room`: `bedroom`, `livingroom`, `office`, `hallway`, `kitchen`; `percent`: integer 0 to 100   | `{room} lights brightness {percent}` |
-| `set_device`             | `device`: `livingroom lamp`, `livingroom tv`, `bedroom projector`, `christmas tree`, `vacuum`; `state`: `on`, `off` | `{device} {state}` |
-| `set_automation`         | `room`: `livingroom`, `office`, `bedroom`, `hallway`, `middlebathroom`, `all`; `state`: `on`, `off` | `all`: `auto {state}`; room: `auto {room} {state}` |
-| `open_building_door`     | none                                                                                          | `building door open`              |
+| Tool | Arguments | brain2 command |
+|------|-----------|----------------|
+| `set_lights` | `room`: available rooms, `all` when all lights are available, or `living room ceiling`; `state`: `on`, `off` | `<room> light <state>`, `all lights <state>`, or `living room ceiling <state>` |
+| `set_light_brightness` | `room`: available dimmable rooms or `living room ceiling`; `percent`: integer from the catalogue range | `<room> light brightness <percent>` or `living room ceiling brightness <percent>` |
+| `set_light_color` | `room`: available colour rooms or `living room ceiling`; `color`: 6 hex digits | `<room> light color <color>` or `living room ceiling color <color>` |
+| `set_device` | `action`: advertised device action, e.g. `christmas tree on`, `tv off`, `printer on`, `vacuum start` | the chosen action |
+| `set_automation` | `room`: available automation rooms or `all` when global automation is available; `state`: `on`, `off` | `<room> automation <state>` or `automation <state>` |
+| `wake_computer` | none | `computer wake` |
+| `goodnight` | none | `goodnight` |
+| `open_building_door` | none | `building door open` |
+
+In the light tools, `living room` controls the small lamp and `living room
+ceiling` is a separate control. `open_building_door` is the only command offered
+outside the brain2 catalogue, and only while the catalogue is available.
+Printer off is deliberately never offered or accepted: brain2 requires two off
+commands within 15 seconds to shut the printer down. The removed bedroom
+projector is not exposed.
 
 A tool call POSTs the command to `HOME_COMMAND_URL` as the query parameter
 `command` (query-escaped), with an empty body. Gweet is one-way: a 2xx response
@@ -293,10 +314,10 @@ only means the command was sent, not that it has run. Tool results tell the
 model exactly that, and report `failed` with a reason otherwise. Invalid tool
 arguments are also returned as failed results so the model can recover.
 
-The tool names, allowed values and command strings are fixed in code and must
-match brain2's gweet `@action` regexes; keep them in sync with the Soniox
-context. The server stops a request after a small fixed limit of model calls in
-one tool loop and plays the error sound instead of looping forever.
+Commands must match the catalogue forms (or the building-door exception), so
+the model cannot invent rooms, devices or actions. The server stops a request
+after a small fixed limit of model calls in one tool loop and plays the error
+sound instead of looping forever.
 
 ### Shortcut tools
 
@@ -312,9 +333,15 @@ shortcut tools:
 
 A home shortcut points at `HOME_COMMAND_URL` with a single `command` query
 parameter; the model only sees the regex and that command, never any shortcut
-URL. Regexes must start with `^` and end with `$` and match case-insensitively.
-Transcripts often end with punctuation, so allow it, for example
-`^movie time\W*$`.
+URL. Shortcut URLs are matched to `HOME_COMMAND_URL` after normalising host and
+scheme case, default ports and percent-encodings of unreserved path characters
+(for example `/%68ook` matches `/hook` without rewriting stored URLs); the rest
+of the path and authentication must match exactly so routing differences such as
+`/hook` versus `/hook/` are preserved. Redirect destinations get the same home
+command query validation, while unrelated redirects keep following up to the
+ten-redirect limit. Regexes must start with `^` and end with `$` and match
+case-insensitively. Transcripts often end with punctuation, so allow it, for
+example `^movie time\W*$`.
 
 Commands may use regex capture placeholders (`$1`, `${1}`, `${name}`; `$$`
 for a literal `$`) filled from the transcript when the shortcut matches. Use
@@ -322,11 +349,15 @@ for a literal `$`) filled from the transcript when the shortcut matches. Use
 of the group name or number. For example, regex `^office (\d+) percent\W*$`
 with command `office lights brightness ${1}` sends `office lights brightness
 5` for `office 5 percent`. `list_shortcuts` shows the template as the command.
-A command without placeholders must be one of the commands the home tools can
-produce; a command with placeholders is accepted if every placeholder refers
-to a group the regex defines, and the expanded command is validated against
-the home tools when the shortcut matches. An invalid expanded command does
-not send anything and plays the error sound.
+A command without placeholders must be a command the loaded brain2 catalogue
+supports (standard forms and allowed legacy equivalents) or `building door
+open`; a command with placeholders is accepted if every placeholder refers to
+a group the regex defines, and the expanded command is validated against the
+catalogue when the shortcut matches. Printer off, projector, unknown commands
+and disabled forms are rejected. When the catalogue is unavailable, creating,
+updating or sending home shortcuts fails without POSTing; custom webhooks are
+unaffected. An invalid expanded command does not send anything and plays the
+error sound.
 
 Indexes come from `list_shortcuts`. Invalid regexes or commands, out-of-range
 indexes, and attempts to update or delete a custom shortcut return a `failed:`
@@ -379,10 +410,17 @@ the command is URL-encoded in the shortcuts file, `$` appears as `%24` there;
 decoding before expansion handles it.
 
 Expanded values are re-encoded, so captures containing spaces or query
-characters cannot inject extra parameters. Expanded home commands are
-validated with the same rules as the home tools at match time; if the
-expansion is not a valid home command, nothing is POSTed and the server plays
-the error sound.
+characters cannot inject extra parameters. Home shortcut commands accept
+standard forms and allowed legacy equivalents, including the legacy living
+room ceiling and lamp targets. Expanded home commands are validated against
+the loaded catalogue at match time (plus `building door open` while the
+catalogue is available); printer off, projector, unsupported commands and
+unavailable catalogues never POST and the server plays the error sound.
+Custom shortcuts pointing at the `HOME_COMMAND_URL` endpoint also have any
+`command` query values validated, even with extra parameters, duplicates or a
+fragment, so they cannot bypass the restriction. With no `HOME_COMMAND_URL`,
+shortcuts with any `command` query parameter are refused at save and execution,
+including expanded templates; webhooks without that query parameter still work.
 
 ### Shortcuts CRUD API
 
@@ -398,6 +436,12 @@ with any username and `API_PASSWORD` as the password.
 | `DELETE` | `/shortcuts/{index}`  | Remove the shortcut at the given index           |
 
 Changes are persisted to the shortcuts file immediately after each write.
+On `POST` and `PUT`, a shortcut URL that targets the normalised
+`HOME_COMMAND_URL` endpoint has every `command` query value validated against
+the loaded catalogue; templates use the same placeholder-group check as the
+model shortcut tools and are fully validated again when expanded at match time.
+When `HOME_COMMAND_URL` is unset, `POST` and `PUT` reject shortcuts whose URL
+has a `command` query parameter, while other webhook URLs remain allowed.
 
 
 ## Voice commands

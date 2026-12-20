@@ -88,6 +88,7 @@ func startFakeSonioxSTTServer(t *testing.T) (*httptest.Server, chan sonioxFrame,
 // Soniox protocol requires: the JSON start message first, then raw binary audio frames,
 // then the finalize control message that maps to the VAD commit.
 func TestSTTWorker_sonioxSendsConfigBeforeAudioThenFinalize(t *testing.T) {
+	loadTestCatalogue(t)
 	originalLanguage := currentSettings.SttLanguage
 	currentSettings.SttLanguage = "en"
 	t.Cleanup(func() { currentSettings.SttLanguage = originalLanguage })
@@ -144,14 +145,17 @@ func TestSTTWorker_sonioxSendsConfigBeforeAudioThenFinalize(t *testing.T) {
 	if len(config.Context.General) != 2 || config.Context.General[0].Key != "domain" ||
 		config.Context.General[0].Value != "home automation voice assistant" ||
 		config.Context.General[1].Key != "rooms" ||
-		config.Context.General[1].Value != "bedroom, living room, office, hallway, kitchen, middle bathroom" {
+		config.Context.General[1].Value != "living room, middle bathroom, kitchen, bedroom, office, hallway" {
 		t.Errorf("context.general: got %+v", config.Context.General)
 	}
 	if config.Context.Text == "" {
 		t.Error("context.text is empty")
 	}
-	if len(config.Context.Terms) != 6 {
-		t.Errorf("context.terms: got %v, want 6 terms", config.Context.Terms)
+	if len(config.Context.Terms) != 9 {
+		t.Errorf("context.terms: got %v, want 9 terms", config.Context.Terms)
+	}
+	if strings.Contains(config.Context.Text, "projector") || strings.Contains(strings.Join(config.Context.Terms, " "), "projector") {
+		t.Errorf("context mentions the removed projector: text=%q terms=%v", config.Context.Text, config.Context.Terms)
 	}
 	var rawConfig map[string]json.RawMessage
 	if err := json.Unmarshal(configFrame.payload, &rawConfig); err != nil {

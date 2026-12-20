@@ -982,7 +982,7 @@ func (session *liveSession) liveToolSpecs() []liveToolSpec {
 		},
 	}}
 	if session.config.backend.Tools {
-		for _, definition := range homeToolDefinitions {
+		for _, definition := range homeToolDefinitions() {
 			parameters := definition.Function.Parameters
 			specs = append(specs, liveToolSpec{
 				name:        definition.Function.Name,
