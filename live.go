@@ -21,7 +21,7 @@ import (
 const geminiLiveEndpoint = "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
 const (
-	liveIdleTimeout        = 15 * time.Second
+	liveIdleTimeout        = 5 * time.Second
 	liveHandshakeTimeout   = 10 * time.Second
 	liveSetupTimeout       = 10 * time.Second
 	liveWriteTimeout       = 10 * time.Second
@@ -567,10 +567,11 @@ type liveSetupEnvelope struct {
 }
 
 type liveSetup struct {
-	Model             string               `json:"model"`
-	GenerationConfig  liveGenerationConfig `json:"generationConfig"`
-	SystemInstruction *liveContent         `json:"systemInstruction,omitempty"`
-	Tools             []liveTool           `json:"tools,omitempty"`
+	Model                   string               `json:"model"`
+	GenerationConfig        liveGenerationConfig `json:"generationConfig"`
+	SystemInstruction       *liveContent         `json:"systemInstruction,omitempty"`
+	Tools                   []liveTool           `json:"tools,omitempty"`
+	InputAudioTranscription *struct{}            `json:"inputAudioTranscription,omitempty"`
 }
 
 type liveGenerationConfig struct {
@@ -637,6 +638,7 @@ func (session *liveSession) buildSetup() liveSetup {
 		Tools: []liveTool{{
 			FunctionDeclarations: session.liveToolDeclarations(),
 		}},
+		InputAudioTranscription: &struct{}{},
 	}
 	if backend.SystemPrompt != "" {
 		setup.SystemInstruction = &liveContent{Parts: []liveContentPart{{Text: backend.SystemPrompt}}}
@@ -683,6 +685,9 @@ func (session *liveSession) performSetup(conn *websocket.Conn) error {
 			if err := conn.SetReadDeadline(time.Time{}); err != nil {
 				return fmt.Errorf("clear Gemini Live setup read deadline: %w", err)
 			}
+			// The idle timeout covers the conversation, so handshake and setup time
+			// must not eat into it.
+			session.touchActivity()
 			return nil
 		}
 		if message.Error != nil {

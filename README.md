@@ -173,7 +173,7 @@ them.
   enabled they get the catalogue-derived home tools, `end_conversation`, and the Live-only
   tools described under [Gemini Live](#gemini-live) independently; the text
   `reply` and shortcut editing tools are not exposed. A session ends on
-  explicit stop, on `end_conversation`, or after 15 seconds without speech or
+  explicit stop, on `end_conversation`, or after 5 seconds without speech or
   playback. A Live-only configuration does not require `SONIOX_API_KEY`;
   mixed Live and Chat Completions configurations still do.
 
@@ -216,7 +216,7 @@ with a burst after a slow read. When Gemini interrupts, queued audio and the
 partially consumed current chunk are dropped without ending the WAV stream.
 
 The session ends on explicit device stop, on the model's `end_conversation`
-tool, after 15 seconds without speech or playback, or on a Gemini error. Server
+tool, after 5 seconds without speech or playback, or on a Gemini error. Server
 end sends `RUN_END` and closes the WAV stream; a failed or disconnected playback
 fetch, or a URL that is never fetched (20 second timeout), also ends the session
 and removes the URL. Only local wake words start Live sessions; announcements
@@ -249,7 +249,7 @@ shared, so treat that confirmation as convenience rather than authentication.
    turn a light on or off and confirm the home command runs.
 3. Say "stop" or "hang up" (or trigger the device's stop path) and confirm the
    microphone closes and the reply audio stops. Repeat with a wake followed by
-   silence: the session should end after 15 seconds without speech or playback.
+   silence: the session should end after 5 seconds without speech or playback.
 4. Disconnect or stop the server while a session is playing. The device should
    return to idle after the media player finishes or times out; restart the
    server and confirm the device reconnects. If a session is stuck, say the

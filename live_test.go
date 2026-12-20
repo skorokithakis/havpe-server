@@ -359,6 +359,10 @@ func TestLiveSessionSetupAudioAndInterruption(t *testing.T) {
 	if !ok || len(modalities) != 1 || modalities[0] != "AUDIO" {
 		t.Errorf("setup responseModalities: %#v", generationConfig["responseModalities"])
 	}
+	inputAudioTranscription, ok := setupObject["inputAudioTranscription"].(map[string]any)
+	if !ok || len(inputAudioTranscription) != 0 {
+		t.Errorf("setup inputAudioTranscription: %#v", setupObject["inputAudioTranscription"])
+	}
 	systemInstruction, ok := setupObject["systemInstruction"].(map[string]any)
 	if !ok {
 		t.Fatalf("setup systemInstruction: %#v", setupObject["systemInstruction"])
@@ -1152,6 +1156,63 @@ func TestLiveSessionHomeToolCancellationStopsWork(t *testing.T) {
 	}
 	if result := response["response"].(map[string]any)["result"].(string); !strings.Contains(result, "command sent: kitchen light on") {
 		t.Errorf("tool result after cancellation: %q", result)
+	}
+}
+
+func TestLiveSessionIdleClockStartsAtSetupComplete(t *testing.T) {
+	backend := &chatBackend{
+		Name:   "live",
+		Live:   true,
+		APIKey: "test-live-secret",
+		Model:  "gemini-live-1",
+	}
+	fake := startFakeGeminiLiveServer(t, backend.APIKey)
+	header := http.Header{}
+	header.Set("x-goog-api-key", backend.APIKey)
+	conn, response, err := websocket.DefaultDialer.Dial(fake.wsURL(), header)
+	if err != nil {
+		if response != nil && response.Body != nil {
+			response.Body.Close()
+		}
+		t.Fatalf("dial fake Gemini Live: %v", err)
+	}
+	defer conn.Close()
+
+	session := &liveSession{
+		config:       liveSessionConfig{backend: backend, idleTimeout: 100 * time.Millisecond},
+		lastActivity: time.Now().Add(-time.Hour),
+	}
+	startedAt := time.Now()
+	if err := session.performSetup(conn); err != nil {
+		t.Fatalf("performSetup: %v", err)
+	}
+	session.stateMutex.Lock()
+	lastActivity := session.lastActivity
+	session.stateMutex.Unlock()
+	if !lastActivity.After(startedAt) {
+		t.Fatalf("setupComplete did not start the idle clock: last activity %v is not after setup started at %v",
+			lastActivity, startedAt)
+	}
+}
+
+func TestLiveSessionInputTranscriptionPreventsIdleTimeout(t *testing.T) {
+	session, _, conn, _, _ := startTestLiveSession(t, false, 400*time.Millisecond, 8)
+	for index := 0; index < 10; index++ {
+		select {
+		case <-session.done():
+			t.Fatalf("session ended while input transcription was active: %s", session.endReason())
+		default:
+		}
+		writeFakeServerMessage(t, conn, map[string]any{
+			"serverContent": map[string]any{
+				"inputTranscription": map[string]any{"text": "hello"},
+			},
+		})
+		time.Sleep(100 * time.Millisecond)
+	}
+	waitSessionDone(t, session, 3*time.Second)
+	if session.endReason() != liveEndReasonIdle {
+		t.Errorf("end reason: got %s, want idle timeout", session.endReason())
 	}
 }
 
