@@ -136,7 +136,6 @@ func TestValidateHomeCommandCatalogueForms(t *testing.T) {
 		"auto on",
 		"auto livingroom off",
 		"auto middlebathroom on",
-		"goodnight",
 		"building door open",
 	}
 	for _, command := range accepted {
@@ -157,6 +156,7 @@ func TestValidateHomeCommandCatalogueForms(t *testing.T) {
 		"auto all off",
 		"auto on office",
 		"exit everything",
+		"goodnight",
 		"cat feeder open",
 		"kitchen light on\n",
 		"office lights brightness 999",
@@ -1326,6 +1326,42 @@ func TestTryShortcut_homeCommandExpansionAndValidation(t *testing.T) {
 				t.Errorf("invalid expanded command leaked %q: %s", secret, text)
 			}
 		}
+	}
+}
+
+// TestTryShortcut_rejectsGoodnightExpansion verifies that a templated home shortcut
+// which expands to goodnight is rejected without any POST.
+func TestTryShortcut_rejectsGoodnightExpansion(t *testing.T) {
+	loadTestCatalogue(t)
+	originalURL, originalShortcuts := homeCommandURL, shortcuts
+	t.Cleanup(func() {
+		homeCommandURL, shortcuts = originalURL, originalShortcuts
+	})
+
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		writer.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	homeCommandURL = server.URL + "/secret-token"
+
+	compiled, cleaned, err := compileShortcutPattern(`^say (\w+)\W*$`)
+	if err != nil {
+		t.Fatalf("compileShortcutPattern: %v", err)
+	}
+	homeURL, err := buildHomeCommandURL("$1")
+	if err != nil {
+		t.Fatalf("buildHomeCommandURL: %v", err)
+	}
+	shortcuts = []shortcut{{Pattern: compiled, rawPattern: cleaned, URL: homeURL}}
+
+	matched, err := tryShortcut("say goodnight")
+	if !matched || err == nil {
+		t.Fatalf("goodnight expansion: got matched=%t err=%v, want matched with error", matched, err)
+	}
+	if hits.Load() != 0 {
+		t.Errorf("goodnight expansion was POSTed: hits=%d", hits.Load())
 	}
 }
 

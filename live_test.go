@@ -379,7 +379,7 @@ func TestLiveSessionSetupAudioAndInterruption(t *testing.T) {
 	}
 	for _, want := range []string{
 		"set_lights", "set_light_brightness", "set_light_color", "set_device",
-		"set_automation", "wake_computer", "goodnight", "open_building_door",
+		"set_automation", "wake_computer", "open_building_door",
 	} {
 		declaration := declarationsByName[want]
 		if declaration == nil {
@@ -404,7 +404,7 @@ func TestLiveSessionSetupAudioAndInterruption(t *testing.T) {
 			t.Errorf("end_conversation has parameters: %#v", endDeclaration)
 		}
 	}
-	for _, forbidden := range []string{"reply", "list_shortcuts", "create_shortcut", "update_shortcut", "delete_shortcut"} {
+	for _, forbidden := range []string{"reply", "goodnight", "list_shortcuts", "create_shortcut", "update_shortcut", "delete_shortcut"} {
 		if declarationsByName[forbidden] != nil {
 			t.Errorf("setup exposes forbidden tool %q", forbidden)
 		}

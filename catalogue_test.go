@@ -186,8 +186,11 @@ func TestLoadHomeCommandCatalogueParsesSupportedForms(t *testing.T) {
 	for _, command := range catalogue.Commands {
 		commands[command.Command] = command
 	}
-	if len(commands) != 15 {
-		t.Fatalf("got %d forms, want 15", len(commands))
+	if len(commands) != 14 {
+		t.Fatalf("got %d forms, want 14", len(commands))
+	}
+	if _, ok := commands["goodnight"]; ok {
+		t.Error("goodnight form was exposed")
 	}
 	if _, ok := commands["bedroom projector on|off"]; ok {
 		t.Error("projector form was exposed")

@@ -450,14 +450,15 @@ type chatMessage struct {
 
 // backendConfig is one backend entry as written in the -backends file.
 type backendConfig struct {
-	BaseURL      string `json:"base_url"`
-	APIKey       string `json:"api_key"`
-	APIKeyEnv    string `json:"api_key_env"`
-	Model        string `json:"model"`
-	SystemPrompt string `json:"system_prompt"`
-	Tools        bool   `json:"tools"`
-	Live         bool   `json:"live"`
-	Voice        string `json:"voice"`
+	BaseURL          string `json:"base_url"`
+	APIKey           string `json:"api_key"`
+	APIKeyEnv        string `json:"api_key_env"`
+	Model            string `json:"model"`
+	SystemPrompt     string `json:"system_prompt"`
+	SystemPromptFile string `json:"system_prompt_file"`
+	Tools            bool   `json:"tools"`
+	Live             bool   `json:"live"`
+	Voice            string `json:"voice"`
 }
 
 // backendsFile is the JSON shape of the -backends file.
@@ -592,6 +593,21 @@ func loadBackends(path string) (*backendsConfig, error) {
 		if strings.TrimSpace(apiKey) == "" {
 			return nil, fmt.Errorf("backend %q: api key is empty", name)
 		}
+		if backend.SystemPrompt != "" && backend.SystemPromptFile != "" {
+			return nil, fmt.Errorf("backend %q: set at most one of system_prompt and system_prompt_file", name)
+		}
+		systemPrompt := backend.SystemPrompt
+		if backend.SystemPromptFile != "" {
+			promptPath := backend.SystemPromptFile
+			if !filepath.IsAbs(promptPath) {
+				promptPath = filepath.Join(filepath.Dir(path), promptPath)
+			}
+			promptData, err := os.ReadFile(promptPath)
+			if err != nil {
+				return nil, fmt.Errorf("backend %q: read system_prompt_file: %w", name, err)
+			}
+			systemPrompt = string(promptData)
+		}
 		baseURL := backend.BaseURL
 		if baseURL == "" && backend.Live {
 			baseURL = geminiLiveEndpoint
@@ -602,7 +618,7 @@ func loadBackends(path string) (*backendsConfig, error) {
 			APIKey:       apiKey,
 			APIKeyEnv:    backend.APIKeyEnv,
 			Model:        backend.Model,
-			SystemPrompt: backend.SystemPrompt,
+			SystemPrompt: systemPrompt,
 			Tools:        backend.Tools,
 			Live:         backend.Live,
 			Voice:        backend.Voice,
@@ -2928,9 +2944,6 @@ func sonioxHomeContext() sonioxContext {
 	if _, ok := homeCatalogue.command(formComputerWake); ok {
 		capabilities = append(capabilities, "waking the computer")
 	}
-	if _, ok := homeCatalogue.command(formGoodnight); ok {
-		capabilities = append(capabilities, "saying goodnight")
-	}
 	capabilities = append(capabilities, "opening the building door", "changing the speaker volume")
 	terms = appendUnique(terms, "building door")
 
@@ -2989,9 +3002,6 @@ func homeToolDefinitions() []chatToolDefinition {
 	}
 	if _, ok := homeCatalogue.command(formComputerWake); ok {
 		definitions = append(definitions, homeNoArgumentToolDefinition("wake_computer", "Wake the computer."))
-	}
-	if _, ok := homeCatalogue.command(formGoodnight); ok {
-		definitions = append(definitions, homeNoArgumentToolDefinition("goodnight", "Turn off the house lights and devices for the night."))
 	}
 	definitions = append(definitions, homeNoArgumentToolDefinition("open_building_door", "Open the building door."))
 	return definitions
@@ -3725,15 +3735,6 @@ func homeToolCommand(name string, arguments string) (string, error) {
 		}
 		return "computer wake", nil
 
-	case "goodnight":
-		if err := validateCatalogueFormAction(formGoodnight, "goodnight"); err != nil {
-			return "", err
-		}
-		if err := decodeNoArguments(arguments); err != nil {
-			return "", err
-		}
-		return "goodnight", nil
-
 	case "open_building_door":
 		if err := decodeNoArguments(arguments); err != nil {
 			return "", err
@@ -4286,11 +4287,8 @@ func validateHomeCommand(command string) error {
 	if command == "building door open" {
 		return nil
 	}
-	switch command {
-	case "computer wake", "start zeus":
+	if command == "computer wake" || command == "start zeus" {
 		return validateCatalogueFormAction(formComputerWake, "wake")
-	case "goodnight":
-		return validateCatalogueFormAction(formGoodnight, "goodnight")
 	}
 	if prefix, action, ok := splitCatalogueCommandAction(command, "on", "off"); ok {
 		return validateCataloguePowerPrefix(prefix, action)

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -110,6 +111,95 @@ func TestLoadBackends(t *testing.T) {
 		invalidPath := writeJSONFile(t, "invalid.json", `{`)
 		if _, err := loadBackends(invalidPath); err == nil {
 			t.Fatal("expected an error for invalid JSON")
+		}
+	})
+
+	t.Run("system prompt files", func(t *testing.T) {
+		directory := t.TempDir()
+		relativePrompt := "Relative prompt.\n"
+		absolutePrompt := "Absolute prompt.\n"
+		if err := os.WriteFile(filepath.Join(directory, "relative.txt"), []byte(relativePrompt), 0o644); err != nil {
+			t.Fatalf("write relative prompt: %v", err)
+		}
+		absolutePath := filepath.Join(directory, "absolute.txt")
+		if err := os.WriteFile(absolutePath, []byte(absolutePrompt), 0o644); err != nil {
+			t.Fatalf("write absolute prompt: %v", err)
+		}
+		path := filepath.Join(directory, "backends.json")
+		content := `{
+			"default": "chat",
+			"devices": {"kitchen": "live"},
+			"backends": {
+				"chat": {
+					"base_url": "https://chat.example",
+					"api_key_env": "HAVPE_TEST_GEMINI_KEY",
+					"model": "chat-model",
+					"system_prompt_file": "relative.txt"
+				},
+				"live": {
+					"live": true,
+					"api_key_env": "HAVPE_TEST_GEMINI_KEY",
+					"model": "live-model",
+					"system_prompt_file": "` + absolutePath + `"
+				}
+			}
+		}`
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatalf("write backends: %v", err)
+		}
+		config, err := loadBackends(path)
+		if err != nil {
+			t.Fatalf("loadBackends: %v", err)
+		}
+		if config.Default.SystemPrompt != relativePrompt {
+			t.Errorf("chat system prompt: got %q, want %q", config.Default.SystemPrompt, relativePrompt)
+		}
+		live := config.backendForDevice("kitchen")
+		if live == nil || live.SystemPrompt != absolutePrompt {
+			t.Errorf("live system prompt: got %+v, want %q", live, absolutePrompt)
+		}
+	})
+
+	t.Run("system prompt file conflicts with inline prompt", func(t *testing.T) {
+		conflictPath := writeJSONFile(t, "conflict.json", `{
+			"default": "gemini",
+			"backends": {
+				"gemini": {
+					"base_url": "https://gemini.example",
+					"api_key_env": "HAVPE_TEST_GEMINI_KEY",
+					"model": "gemini-model",
+					"system_prompt": "Be brief.",
+					"system_prompt_file": "prompt.txt"
+				}
+			}
+		}`)
+		promptPath := filepath.Join(filepath.Dir(conflictPath), "prompt.txt")
+		if err := os.WriteFile(promptPath, []byte("From file."), 0o644); err != nil {
+			t.Fatalf("write prompt: %v", err)
+		}
+		_, err := loadBackends(conflictPath)
+		if err == nil {
+			t.Fatal("expected an error when both system_prompt and system_prompt_file are set")
+		}
+		if !strings.Contains(err.Error(), `backend "gemini": set at most one of system_prompt and system_prompt_file`) {
+			t.Fatalf("conflict error: got %q", err)
+		}
+	})
+
+	t.Run("missing system prompt file", func(t *testing.T) {
+		missingPath := writeJSONFile(t, "missing-prompt.json", `{
+			"default": "gemini",
+			"backends": {
+				"gemini": {
+					"base_url": "https://gemini.example",
+					"api_key_env": "HAVPE_TEST_GEMINI_KEY",
+					"model": "gemini-model",
+					"system_prompt_file": "does-not-exist.txt"
+				}
+			}
+		}`)
+		if _, err := loadBackends(missingPath); err == nil {
+			t.Fatal("expected an error for an unreadable system_prompt_file")
 		}
 	})
 }

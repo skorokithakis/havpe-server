@@ -47,7 +47,7 @@ func TestHomeToolCommand(t *testing.T) {
 		{name: "automation office off", tool: "set_automation", args: `{"room":"office","state":"off"}`, want: "office automation off"},
 		{name: "automation kitchen rejected", tool: "set_automation", args: `{"room":"kitchen","state":"off"}`, wantErr: true},
 		{name: "computer wake", tool: "wake_computer", args: `{}`, want: "computer wake"},
-		{name: "goodnight", tool: "goodnight", args: ``, want: "goodnight"},
+		{name: "goodnight rejected", tool: "goodnight", args: ``, wantErr: true},
 		{name: "open door", tool: "open_building_door", args: `{}`, want: "building door open"},
 		{name: "open door empty args", tool: "open_building_door", args: ``, want: "building door open"},
 		{name: "invalid room", tool: "set_lights", args: `{"room":"garage","state":"on"}`, wantErr: true},
@@ -146,8 +146,8 @@ func TestHomeToolsSkipDisabledCatalogueTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse catalogue: %v", err)
 	}
-	if len(catalogue.Commands) != 2 {
-		t.Fatalf("got %d usable forms, want 2: %+v", len(catalogue.Commands), catalogue.Commands)
+	if len(catalogue.Commands) != 1 {
+		t.Fatalf("got %d usable forms, want 1: %+v", len(catalogue.Commands), catalogue.Commands)
 	}
 	original := homeCatalogue
 	homeCatalogue = catalogue
@@ -162,16 +162,22 @@ func TestHomeToolsSkipDisabledCatalogueTargets(t *testing.T) {
 			t.Errorf("disabled tool %q was offered: %v", name, names)
 		}
 	}
-	for _, name := range []string{"wake_computer", "goodnight", "open_building_door"} {
+	for _, name := range []string{"wake_computer", "open_building_door"} {
 		if !stringInSlice(name, names) {
 			t.Errorf("available tool %q was not offered: %v", name, names)
 		}
+	}
+	if stringInSlice("goodnight", names) {
+		t.Errorf("goodnight tool was offered: %v", names)
 	}
 	if _, err := homeToolCommand("set_lights", `{"room":"kitchen","state":"on"}`); err == nil {
 		t.Error("set_lights accepted with no configured target rooms")
 	}
 	if command, err := homeToolCommand("wake_computer", `{}`); err != nil || command != "computer wake" {
 		t.Errorf("wake_computer: got (%q, %v), want computer wake", command, err)
+	}
+	if command, err := homeToolCommand("goodnight", `{}`); err == nil {
+		t.Errorf("goodnight accepted with command %q", command)
 	}
 }
 
@@ -224,6 +230,18 @@ func TestSonioxHomeContextWithoutCatalogue(t *testing.T) {
 	}
 	if len(context.Terms) != 0 {
 		t.Errorf("unavailable home context terms: got %v, want none", context.Terms)
+	}
+}
+
+func TestSonioxHomeContextOmitsGoodnight(t *testing.T) {
+	loadTestCatalogue(t)
+
+	context := sonioxHomeContext()
+	if strings.Contains(strings.ToLower(context.Text), "goodnight") {
+		t.Errorf("home context mentions goodnight: %q", context.Text)
+	}
+	if strings.Contains(strings.ToLower(strings.Join(context.Terms, " ")), "goodnight") {
+		t.Errorf("home context terms mention goodnight: %v", context.Terms)
 	}
 }
 

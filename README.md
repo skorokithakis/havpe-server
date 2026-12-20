@@ -154,15 +154,21 @@ them.
   `HelloResponse: server_info="..." name="kitchen" api_version=1.10`.
 - `backends` maps each backend name to its config. `base_url` and `model` are
   required, plus exactly one of `api_key` (the key itself) and `api_key_env`
-  (the name of an environment variable that holds the key). `system_prompt`
-  and `tools` are optional. `voice` is optional and only allowed on backends
-  with `"live": true`, where it sets the Gemini Live voice name (for example
+  (the name of an environment variable that holds the key). `system_prompt`,
+  `system_prompt_file` and `tools` are optional; use at most one of
+  `system_prompt` and `system_prompt_file`. `system_prompt_file` names a file
+  containing the system prompt, resolved relative to the directory containing
+  the backends file unless the path is absolute. Prompt files are read once at
+  startup for both Chat Completions and Live backends: restart the server to
+  pick up edits. `voice` is optional and only allowed on backends with
+  `"live": true`, where it sets the Gemini Live voice name (for example
   `Kore`); leave it unset to use Gemini's default voice. Prefer `api_key_env`
   if the file may be shared or committed.
 - Requests are POSTed to `{base_url}/chat/completions` (a trailing slash on
   `base_url` is fine) with `Authorization: Bearer <key>`. The server fails at
   startup if the file is missing or invalid, a required field is missing, both
-  or neither of `api_key` and `api_key_env` are set, or a referenced key
+  `system_prompt` and `system_prompt_file` are set, a prompt file is unreadable,
+  both or neither of `api_key` and `api_key_env` are set, or a referenced key
   variable is empty.
 - A backend with `"live": true` uses Gemini Live through Google AI Studio
   instead of Chat Completions. `model` is the Live model (for example
@@ -298,7 +304,6 @@ and the model can only call controls present in the catalogue.
 | `set_device` | `action`: advertised device action, e.g. `christmas tree on`, `tv off`, `printer on`, `vacuum start` | the chosen action |
 | `set_automation` | `room`: available automation rooms or `all` when global automation is available; `state`: `on`, `off` | `<room> automation <state>` or `automation <state>` |
 | `wake_computer` | none | `computer wake` |
-| `goodnight` | none | `goodnight` |
 | `open_building_door` | none | `building door open` |
 
 In the light tools, `living room` controls the small lamp and `living room
@@ -377,13 +382,17 @@ The shortcuts file is a JSON array of `["regex", "url"]` pairs:
 
 ```json
 [
-  ["turn on the lights", "http://homeassistant.local:8123/api/webhook/lights-on"],
-  ["^(good night|goodnight)$", "http://homeassistant.local:8123/api/webhook/goodnight"]
+  ["turn on the lights", "http://homeassistant.local:8123/api/webhook/lights-on"]
 ]
 ```
 
 Pass the path to this file with the `-shortcuts` flag. If the file does not
 exist it is created automatically as an empty list (`[]`).
+
+Existing shortcuts are not migrated automatically when upgrading. Remove any
+remaining goodnight shortcut manually: both an old custom goodnight webhook and
+a home-command shortcut whose command is `goodnight` (which is now rejected
+without sending). Leave unrelated custom webhooks unchanged.
 
 ### Capture placeholders
 
@@ -616,6 +625,18 @@ docker compose create --build
 docker compose cp backends.json main:/config/backends.json
 docker compose up -d
 ```
+
+If a backend uses `system_prompt_file`, keep the private prompt file alongside
+`backends.json` in the `config` volume rather than in the repository, and
+reference it by a relative path (for example
+`"system_prompt_file": "system-prompt.txt"`):
+
+```bash
+docker compose cp system-prompt.txt main:/config/system-prompt.txt
+```
+
+Run that copy before `docker compose up -d`, and restart the container after
+changing the prompt file.
 
 ### From source
 

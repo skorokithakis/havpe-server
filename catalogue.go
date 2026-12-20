@@ -46,7 +46,6 @@ const (
 	formComputerWake                = "computer wake"
 	formGlobalAutomation            = "automation on|off"
 	formRoomAutomation              = "<room> automation on|off"
-	formGoodnight                   = "goodnight"
 )
 
 // recognisedCatalogueActions is the single list of standard brain2 command forms this
@@ -69,7 +68,6 @@ var recognisedCatalogueActions = map[string][]string{
 	formComputerWake:                {"wake"},
 	formGlobalAutomation:            {"on", "off"},
 	formRoomAutomation:              {"on", "off"},
-	formGoodnight:                   {"goodnight"},
 }
 
 type commandCatalogue struct {
